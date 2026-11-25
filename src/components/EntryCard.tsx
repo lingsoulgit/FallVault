@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { Lock, Star, ExternalLink, Copy, Eye, EyeOff, Edit2, Trash2, Paperclip, Folder, GripVertical } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
-import { toggleFavorite, moveEntryToTrash } from '@/lib/db';
+import { moveEntryToTrash } from '@/lib/db';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { GlareHover } from '@/components/GlareHover';
@@ -36,7 +36,7 @@ export function EntryCard({ entry, index = 0, dragHandleRef }: {
   index?: number;
   dragHandleRef?: React.Ref<HTMLButtonElement>;
 }) {
-  const { setEditingEntry, setIsEntryModalOpen, setDetailOpen, setSelectedEntryId, refreshAll, setConfirmDialog, settings } = useAppStore();
+  const { setEditingEntry, setIsEntryModalOpen, setDetailOpen, setSelectedEntryId, toggleEntryFavorite, refreshAll, setConfirmDialog, settings } = useAppStore();
   const { addToast } = useToastStore();
   const isEn = settings?.language === 'en';
   const [showPassword, setShowPassword] = useState(false);
@@ -94,9 +94,12 @@ export function EntryCard({ entry, index = 0, dragHandleRef }: {
 
   const handleToggleFavorite = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    await toggleFavorite(entry.id);
-    await refreshAll();
-    addToast(entry.is_favorite ? '已取消收藏' : '已添加到收藏夹', 'success');
+    try {
+      const isFavorite = await toggleEntryFavorite(entry.id);
+      if (isFavorite !== undefined) addToast(isFavorite ? '已添加到收藏夹' : '已取消收藏', 'success');
+    } catch {
+      addToast(isEn ? 'Unable to update favorite. Please try again.' : '收藏操作失败，请重试', 'error');
+    }
   };
 
   const handleDelete = (e: React.MouseEvent) => {

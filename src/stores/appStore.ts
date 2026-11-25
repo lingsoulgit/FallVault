@@ -67,6 +67,7 @@ interface AppState {
   setIsTotpMigrationOpen: (open: boolean) => void;
   setConfirmDialog: (dialog: Partial<AppState['confirmDialog']>) => void;
   updateSettings: (settings: Partial<AppSettings>) => void;
+  toggleEntryFavorite: (id: number) => Promise<boolean | undefined>;
   refreshAll: () => Promise<void>;
 }
 
@@ -143,6 +144,7 @@ function loadSettings(): AppSettings {
 }
 
 const initialSettings = loadSettings();
+const pendingFavoriteIds = new Set<number>();
 
 export const useAppStore = create<AppState>((set, get) => ({
   entries: [],
@@ -215,6 +217,31 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     } catch {
       set({ settings: next });
+    }
+  },
+
+  toggleEntryFavorite: async (id) => {
+    if (pendingFavoriteIds.has(id)) return;
+    pendingFavoriteIds.add(id);
+    try {
+      const { toggleFavorite, getFavorites } = await import('@/lib/db');
+      await toggleFavorite(id);
+      const favorites = await getFavorites();
+      const isFavorite = favorites.some((entry) => entry.id === id);
+      let applied = false;
+      set((state) => {
+        // 解锁状态或当前列表已变化时，不把旧请求的数据重新写回。
+        if (!state.entries.some((entry) => entry.id === id)
+          && !state.favorites.some((entry) => entry.id === id)) return state;
+        applied = true;
+        return {
+          entries: state.entries.map((entry) => entry.id === id ? { ...entry, is_favorite: isFavorite } : entry),
+          favorites,
+        };
+      });
+      return applied ? isFavorite : undefined;
+    } finally {
+      pendingFavoriteIds.delete(id);
     }
   },
 

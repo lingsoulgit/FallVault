@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { Lock, Star, ExternalLink, Copy, Eye, EyeOff, Edit2, Trash2, Paperclip, X, Wand2, Folder } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
-import { getEntryTags, toggleFavorite, moveEntryToTrash } from '@/lib/db';
+import { getEntryTags, moveEntryToTrash } from '@/lib/db';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { getShareableOtpAuthUri, getTotpPeriod, getTotpWithRemaining } from '@/lib/totp';
@@ -27,7 +27,7 @@ function getFaviconUrl(website: string): string | null {
 export function EntryDetail() {
   const {
     entries, selectedEntryId, isDetailOpen, setDetailOpen,
-    setEditingEntry, setNewEntryPrefill, setIsEntryModalOpen, setConfirmDialog, refreshAll,
+    setEditingEntry, setNewEntryPrefill, setIsEntryModalOpen, setConfirmDialog, toggleEntryFavorite, refreshAll,
   } = useAppStore();
   const { addToast } = useToastStore();
   const isEn = useAppStore((s) => s.settings.language === 'en');
@@ -96,9 +96,14 @@ export function EntryDetail() {
   };
 
   const handleToggleFavorite = async () => {
-    await toggleFavorite(entry.id);
-    await refreshAll();
-    addToast(entry.is_favorite ? (isEn ? 'Unfavorited' : '已取消收藏') : (isEn ? 'Favorited' : '已添加到收藏夹'), 'success');
+    try {
+      const isFavorite = await toggleEntryFavorite(entry.id);
+      if (isFavorite !== undefined) {
+        addToast(isFavorite ? (isEn ? 'Favorited' : '已添加到收藏夹') : (isEn ? 'Unfavorited' : '已取消收藏'), 'success');
+      }
+    } catch {
+      addToast(isEn ? 'Unable to update favorite. Please try again.' : '收藏操作失败，请重试', 'error');
+    }
   };
 
   const handleDelete = () => {
