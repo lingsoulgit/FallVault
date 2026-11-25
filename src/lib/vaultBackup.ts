@@ -1,32 +1,21 @@
 // .fvault 加密备份：导出（含附件）与恢复
-// 整包格式：AES-256-GCM 加密的 JSON（含全部条目、分类、标签、附件 base64）
+// v2：加密完整快照 + 同级 objects/ 独立加密附件；仍支持读取旧版内嵌备份。
 // 备份密码通过 PBKDF2(15万次) 派生密钥 → 随机 data key 加密数据 → data key 抛加密存文件头
-import { writeFile } from '@tauri-apps/plugin-fs';
 import Database from '@tauri-apps/plugin-sql';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
-import { getMasterKey, encryptField, decryptField, isEncryptedField, metaGet, metaSet } from './crypto';
+import { getMasterKey, encryptField, decryptField, isEncryptedField, metaGet, metaSet, decryptAttachment, encryptAttachment } from './crypto';
+import { buildSnapshot, restoreSnapshot, backupRoot } from './snapshotBackup';
+import { writeTextFile } from './rustFs';
 import { getDbPath } from './dbPath';
 import { markVaultChanged } from './vaultChange';
 
 const PBKDF2_ITERATIONS = 150_000;
-const SALT_LENGTH = 16;
-const IV_LENGTH = 12;
 
-const b64 = (bytes: Uint8Array) => {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
-};
 const unb64 = (s: string) => {
   const bin = atob(s);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
-};
-const rand = (n: number) => {
-  const b = new Uint8Array(n);
-  crypto.getRandomValues(b);
-  return b;
 };
 
 async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey> {
@@ -47,15 +36,6 @@ async function deriveKey(password: string, salt: Uint8Array): Promise<CryptoKey>
   );
 }
 
-async function aesEncrypt(key: CryptoKey, plaintext: Uint8Array): Promise<{ iv: string; ct: string }> {
-  const iv = rand(IV_LENGTH);
-  const ct = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as unknown as BufferSource },
-    key,
-    plaintext as unknown as BufferSource
-  );
-  return { iv: b64(iv), ct: b64(new Uint8Array(ct)) };
-}
 
 async function aesDecrypt(key: CryptoKey, iv: string, ct: string): Promise<Uint8Array> {
   const dec = await crypto.subtle.decrypt(
@@ -110,123 +90,20 @@ export function backupStamp(): string {
 export async function buildBackupContent(
   password: string,
   includeAttachments: boolean = true,
+  root?: string,
 ): Promise<{ content: string; entryCount: number; attachmentCount: number }> {
-  const masterKey = getMasterKey();
-  if (!masterKey) throw new Error('vault locked');
-
-  const d = await Database.load(await getDbPath());
-
-  // 读取全部数据
-  const folderRows: any[] = await d.select('SELECT * FROM folders');
-  const tagRows: any[] = await d.select('SELECT * FROM tags');
-  const entryRows: any[] = await d.select('SELECT * FROM entries');
-  const etRows: any[] = await d.select('SELECT entry_id, tag_id FROM entry_tags');
-  const attachRows: any[] = await d.select('SELECT * FROM attachments');
-
-  const etMap = new Map<number, number[]>();
-  etRows.forEach((r) => {
-    const arr = etMap.get(r.entry_id) || [];
-    arr.push(Number(r.tag_id));
-    etMap.set(r.entry_id, arr);
-  });
-
-  // 附件读取（base64）
-  const attachByEntry = new Map<number, { name: string; data_b64: string; size: number }[]>();
-  let attachmentCount = 0;
-  if (includeAttachments) {
-    const { readFile } = await import('@tauri-apps/plugin-fs');
-    for (const a of attachRows) {
-      try {
-        const buf = await readFile(a.file_path);
-        const bytes = new Uint8Array(buf);
-        const row = { name: a.file_name, data_b64: b64(bytes), size: bytes.length };
-        const arr = attachByEntry.get(a.entry_id) || [];
-        arr.push(row);
-        attachByEntry.set(a.entry_id, arr);
-        attachmentCount++;
-      } catch {
-        // 附件文件可能已丢失，跳过
-      }
-    }
-  }
-
-  const entries: BackupData['entries'] = [];
-  for (const e of entryRows) {
-    const decrypt = async (v: string) => {
-      if (!v) return '';
-      if (!isEncryptedField(v)) return v; // 明文旧数据
-      return decryptField(masterKey as any, v);
-    };
-    const customFieldsText = await decrypt(e.custom_fields || '');
-    const customFields = customFieldsText ? JSON.parse(customFieldsText) : [];
-    if (!Array.isArray(customFields)) throw new Error(`账号 ${e.id} 的自定义字段格式无效，已停止生成备份`);
-    entries.push({
-      id: e.id,
-      title: e.title || '',
-      username: await decrypt(e.username || ''),
-      password: await decrypt(e.password || ''),
-      website: e.website || '',
-      notes: await decrypt(e.notes || ''),
-      totp_secret: await decrypt(e.totp_secret || ''),
-      custom_fields: customFields,
-      icon: e.icon || '',
-      folder_id: e.folder_id ?? null,
-      is_favorite: !!e.is_favorite,
-      created_at: e.created_at || '',
-      updated_at: e.updated_at || '',
-      tag_ids: etMap.get(e.id) || [],
-      attachments: includeAttachments ? (attachByEntry.get(e.id) || []) : undefined,
-    });
-  }
-
-  const data: BackupData = {
-    app: 'FallVault',
-    version: '1.1.9',
-    exportedAt: new Date().toISOString(),
-    folders: folderRows.map((f) => ({ id: f.id, name: f.name, icon: f.icon || '', parent_id: f.parent_id ?? null })),
-    tags: tagRows.map((t) => ({ id: t.id, name: t.name, color: t.color || '#7DD3C0' })),
-    entries,
-  };
-
-  // iOS 透传数据原样带回（本机界面不展示，仅随备份往返）
-  const bankCardsRaw = await metaGet('ios_bank_cards');
-  if (bankCardsRaw) {
-    try { data.bankCards = JSON.parse(bankCardsRaw); } catch { /* 旧数据损坏则忽略 */ }
-  }
-
-  // 整包加密：
-  // 1. 生成随机 salt + 备份密码派生收件密钥
-  // 2. 生成随机 data key，用它 AES-GCM 加密 JSON 数据
-  // 3. data key 用收件密钥加密，连同 salt/iv 存文件头
-  const salt = rand(SALT_LENGTH);
-  const receiverKey = await deriveKey(password, salt);
-  const dataKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
-  const dataKeyRaw = await crypto.subtle.exportKey('raw', dataKey as CryptoKey);
-  const wrapped = await aesEncrypt(receiverKey, new Uint8Array(dataKeyRaw));
-
-  const payload = new TextEncoder().encode(JSON.stringify(data));
-  const body = await aesEncrypt(dataKey as CryptoKey, payload);
-
-  const fileContent = JSON.stringify({
-    fvault: 1,
-    salt: b64(salt),
-    wrapped_iv: wrapped.iv,
-    wrapped_ct: wrapped.ct,
-    body_iv: body.iv,
-    body_ct: body.ct,
-    created: data.exportedAt,
-  });
-
-  return { content: fileContent, entryCount: entries.length, attachmentCount };
+  const dir = root ?? await (await import('./backupManager')).getBackupDir();
+  return buildSnapshot(password, dir, includeAttachments);
 }
+
 
 export async function exportVault(
   password: string,
   savePath: string,
   includeAttachments: boolean = true,
 ): Promise<BackupResult> {
-  const { content, entryCount, attachmentCount } = await buildBackupContent(password, includeAttachments);
-  await writeFile(savePath, new TextEncoder().encode(content));
+  const { content, entryCount, attachmentCount } = await buildBackupContent(password, includeAttachments, backupRoot(savePath));
+  await writeTextFile(savePath, content);
   return { exported: entryCount, attachments: attachmentCount };
 }
 
@@ -237,17 +114,22 @@ export interface RestoreResult {
   tags: number;
   newEntries: number;
   skippedEntries: number;
+  fullSnapshot?: boolean;
 }
 
 export async function restoreVault(password: string, filePath: string): Promise<RestoreResult> {
-  const { readFile } = await import('@tauri-apps/plugin-fs');
-  const buf = await readFile(filePath);
-  const text = new TextDecoder().decode(new Uint8Array(buf));
+  const { readTextFile } = await import('./rustFs');
+  const text = await readTextFile(filePath);
+  if (JSON.parse(text).fvault === 2) return restoreSnapshot(password, text, backupRoot(filePath));
   return applyBackupContent(password, text);
 }
 
 // 与 restoreVault 相同，但接收已读取的文件内容字符串（用于走 Rust 读取的自动备份恢复）
-export async function restoreVaultFromContent(password: string, text: string): Promise<RestoreResult> {
+export async function restoreVaultFromContent(password: string, text: string, root?: string): Promise<RestoreResult> {
+  if (JSON.parse(text).fvault === 2) {
+    if (!root) throw new Error('恢复完整快照需要备份所在目录及 objects 文件夹');
+    return restoreSnapshot(password, text, root);
+  }
   return applyBackupContent(password, text);
 }
 
@@ -430,6 +312,18 @@ export async function applyEntryRecovery(preview: EntryRecoveryPreview): Promise
 async function applyBackupContent(password: string, text: string): Promise<RestoreResult> {
   const data = await decryptBackupContent(password, text);
 
+  // Legacy backups did not carry the source salt/key. Verify all encrypted
+  // attachments BEFORE changing the database; never import unreadable bytes.
+  const portableAttachments = new Map<string, Uint8Array>();
+  for (const e of data.entries) for (const att of e.attachments || []) {
+    try {
+      const plain = await decryptAttachment(unb64(att.data_b64));
+      portableAttachments.set(att.data_b64, (await encryptAttachment(plain)).encrypted);
+    } catch {
+      throw new Error('旧版备份的附件缺少原保险库密钥，无法在此电脑完整恢复。请在原电脑解锁后重新生成新版完整备份。');
+    }
+  }
+
   const d = await Database.load(await getDbPath());
   const masterKey = getMasterKey();
   if (!masterKey) throw new Error('vault locked');
@@ -528,7 +422,7 @@ async function applyBackupContent(password: string, text: string): Promise<Resto
       const attDir = await getAttachmentsDir();
       for (const att of e.attachments) {
         const destPath = `${attDir}\\att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${att.name.replace(/[\\/:*?"<>|]/g, '_')}`;
-        await writeFileBytes(destPath, unb64(att.data_b64));
+        await writeFileBytes(destPath, portableAttachments.get(att.data_b64)!);
         await d.execute(
           'INSERT INTO attachments (entry_id, file_name, file_path, file_size) VALUES (?, ?, ?, ?)',
           [newEntryId, att.name, destPath, att.size]

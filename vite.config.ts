@@ -10,6 +10,14 @@ export default defineConfig(async () => ({
     },
   },
   clearScreen: false,
+  build: {
+    rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, 'index.html'),
+        capture: path.resolve(__dirname, 'capture.html'),
+      },
+    },
+  },
   server: {
     port: 5174,
     strictPort: true,

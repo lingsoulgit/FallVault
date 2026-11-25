@@ -1,5 +1,5 @@
 // GitHub 备份同步：把本地加密的 .fvault 备份上传到用户私有仓库（或下载回来）。
-// 仅同步「已加密的 .fvault 文件」——绝不触碰主密码明文，安全问题不甩给仓库明文。
+// 同步加密 .fvault 快照及 objects/ 加密附件分块，不上传主密码或附件明文。
 // 安全原则：所有命令体用 catch_unwind 包裹，任何 panic 都转成 Err 返回（弹提示），绝不 abort 进程黑屏。
 // 令牌（PAT）只存本机 Windows 凭据管理器（Win32 Cred API，CRED_PERSIST_LOCAL_MACHINE），不进仓库、不进 git、不进 .fvault。
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -19,7 +19,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 const API: &str = "https://api.github.com";
 const MD_NAME: &str = "README.md";
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(300);
 const SOURCE_REPO: &str = "https://github.com/b3050605492-bot/FallVault";
 
 #[derive(Serialize)]
@@ -220,10 +220,12 @@ fn ensure_readme(cli: &reqwest::blocking::Client, token: &str, repo: &str) -> Re
     }
     let body = format!(
         "# FallVault 备份仓库\n\n\
-此仓库由 [FallVault]({}) 自动备份使用，里面只存放**已加密**的 `fallvault-backup-*.fvault` 文件（文件名带时间，每次备份一个）。\n\n\
+此仓库由 [FallVault]({}) 自动备份使用，保存**已加密**的 `fallvault-backup-*.fvault` 账号快照与 `objects/` 附件分块。相同附件内容复用分块。\n\n\
 ## 重要说明\n\
 - 备份文件用你的 **FallVault 主密码** 加密（AES-256-GCM），文件名形如 `fallvault-backup-2026-08-22-14:18:05.fvault`。\n\
-- 恢复备份时，请在 FallVault 的「加密备份」里选择该文件，并输入你的**主密码**解密。\n\
+- 在另一台电脑恢复时，请先使用新版 FallVault「下载备份」，将 `.fvault` 与同级 `objects/` 一起保留，再选择快照并输入生成备份时的**主密码**。\n\
+- 新版恢复会校验附件，完整还原账号、回收站、排序、密码历史与本地媒体；新电脑的数据路径、主密码和 Windows 凭据保持本机配置。\n\
+- 保留份数针对账号快照；共享附件分块会保留以保护历史快照。Git 历史占用不会随删除快照自动释放。\n\
 - **主密码不会、也绝不会上传到任何仓库或云端**，请务必牢记自己的主密码。\n\
 - 本文件不含任何明文凭据。\n\n\
 ## 源码\n\
@@ -252,11 +254,6 @@ fn local_ts() -> String {
     )
 }
 
-// 备份文件名（带本地时间，分隔符清晰）：fallvault-backup-YYYY-MM-DD-HH:MM:SS.fvault
-fn backup_filename() -> String {
-    format!("fallvault-backup-{}.fvault", local_ts())
-}
-
 // 列出仓库里所有 fallvault-backup-*.fvault 文件（返回 (文件名, sha)）
 fn list_backup_files(
     cli: &reqwest::blocking::Client,
@@ -270,7 +267,7 @@ fn list_backup_files(
         .send()
         .map_err(|e| format!("列举文件失败：{}", e))?;
     if !resp.status().is_success() {
-        return Ok(vec![]);
+        return Err(format!("列举备份失败：GitHub 返回 {}", resp.status()));
     }
     let arr: Vec<serde_json::Value> = resp.json().map_err(|e| e.to_string())?;
     let mut out = vec![];
@@ -284,7 +281,7 @@ fn list_backup_files(
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0)); // 文件名时间戳升序，最新的在最后
+    out.sort_by_key(|a| a.0.replace(':', "-")); // 同时兼容旧版冒号时间戳
     Ok(out)
 }
 
@@ -300,106 +297,52 @@ fn delete_remote_file(
     let mut body = HashMap::new();
     body.insert("message", format!("Prune old backup {}", name));
     body.insert("sha", sha.to_string());
-    cli.delete(&url)
+    let response = cli.delete(&url)
         .bearer_auth(token)
         .json(&body)
         .send()
         .map_err(|e| format!("删除旧备份失败：{}", e))?;
+    if !response.status().is_success() { return Err(format!("删除旧备份失败：{}", response.status())); }
     Ok(())
 }
 
 const DEFAULT_KEEP_MAX: usize = 10;
 const MAX_KEEP_MAX: usize = 100;
 
-// 上传最新备份到仓库（每次生成带时间的新文件名，并清理旧备份；首次创建说明 md）
+// Objects are uploaded first; the snapshot is published only after they exist.
 #[tauri::command]
-pub fn github_upload_backup(
+pub async fn github_upload_backup(
     token: String,
     repo: String,
     data_dir: String,
     max_backups: Option<usize>,
+    backup_path: Option<String>,
 ) -> Result<String, String> {
-    safe_run(|| {
-        let keep_max = max_backups
-            .unwrap_or(DEFAULT_KEEP_MAX)
-            .clamp(1, MAX_KEEP_MAX);
-        let backup_dir = Path::new(&data_dir).join("backups");
-        let src = latest_backup(&backup_dir)?;
-        let bytes = fs::read(&src).map_err(|e| format!("读取备份失败：{}", e))?;
-        let b64 = B64.encode(&bytes);
-
+    tauri::async_runtime::spawn_blocking(move || safe_run(|| {
+        let keep_max = max_backups.unwrap_or(DEFAULT_KEEP_MAX).clamp(1, MAX_KEEP_MAX);
+        let src = match backup_path {
+            Some(path) => path,
+            None => latest_backup(&Path::new(&data_dir).join("backups"))?,
+        };
         let cli = build_client()?;
-
-        // 首次备份时生成说明 md（不含密码）
         ensure_readme(&cli, &token, &repo)?;
-
-        // 每次一个新的带时间文件名，不再覆盖同一个
-        let fname = backup_filename();
-        let url = format!("{}/repos/{}/contents/{}", API, repo, fname);
-        let mut body = HashMap::new();
-        body.insert("message", format!("FallVault backup {}", fname));
-        body.insert("content", b64);
-
-        let resp = cli
-            .put(&url)
-            .bearer_auth(&token)
-            .json(&body)
-            .send()
-            .map_err(|e| format!("上传失败（网络或代理问题？）：{}", e))?;
-        if !resp.status().is_success() {
-            let code = resp.status().as_u16();
-            return Err(format!(
-                "上传失败，GitHub 返回 {}（仓库名对吗？需 owner/name 格式，且 token 有写权限）",
-                code
-            ));
-        }
-
-        // 清理：按用户设置保留最近若干份（后端限制为 1..=100）
+        let unique = std::time::SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_nanos();
+        let fname = format!("fallvault-backup-{}-{unique}.fvault", local_ts().replace(':', "-"));
+        let uploaded = crate::backup_transport::upload(&cli, &token, &repo, Path::new(&src), &fname)?;
         let mut files = list_backup_files(&cli, &token, &repo)?;
         while files.len() > keep_max {
             let (old_name, old_sha) = files.remove(0);
-            let _ = delete_remote_file(&cli, &token, &repo, &old_name, &old_sha);
+            delete_remote_file(&cli, &token, &repo, &old_name, &old_sha)?;
         }
-
-        Ok(format!("已上传到 {}/{}（{}）", repo, fname, local_ts()))
-    })
+        // Shared immutable objects are retained. Never prune them using just the
+        // newest snapshot: older retained snapshots may still reference them.
+        Ok(format!("已上传到 {repo}/{fname}（新增 {uploaded} 个附件分块）"))
+    })).await.map_err(|e| e.to_string())?
 }
 
-// 从仓库下载「所有」备份文件：返回 [(文件名, base64内容)]，由前端让用户选文件夹批量保存
 #[tauri::command]
-pub fn github_download_backup(token: String, repo: String) -> Result<serde_json::Value, String> {
-    safe_run(|| {
-        let cli = build_client()?;
-        // 列出所有备份（按文件名升序，最旧的在前）
-        let files = list_backup_files(&cli, &token, &repo)?;
-        if files.is_empty() {
-            return Err("仓库里还没有 FallVault 备份，请先上传一次".into());
-        }
-        let mut items: Vec<serde_json::Value> = Vec::new();
-        for (fname, _sha) in files {
-            let url = format!("{}/repos/{}/contents/{}", API, repo, fname);
-            let resp = cli
-                .get(&url)
-                .bearer_auth(&token)
-                .send()
-                .map_err(|e| format!("下载失败（网络或代理问题？）：{}", e))?;
-            if !resp.status().is_success() {
-                return Err(format!("下载 {} 失败，GitHub 返回 {}", fname, resp.status().as_u16()));
-            }
-            let j: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
-            let content = j
-                .get("content")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("{} 返回数据缺少 content", fname))?;
-            let clean = content.replace('\n', "").replace('\r', "");
-            let bytes = B64.decode(clean).map_err(|e| format!("{} 解码失败：{}", fname, e))?;
-            let mut obj = serde_json::Map::new();
-            obj.insert("filename".into(), serde_json::Value::String(fname));
-            obj.insert("content".into(), serde_json::Value::String(B64.encode(&bytes)));
-            items.push(serde_json::Value::Object(obj));
-        }
-        let mut out = serde_json::Map::new();
-        out.insert("files".into(), serde_json::Value::Array(items));
-        Ok(serde_json::Value::Object(out))
-    })
+pub async fn github_download_backup(token: String, repo: String, directory: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || safe_run(|| crate::backup_transport::download(&build_client()?, &token, &repo, Path::new(&directory))))
+        .await.map_err(|e| e.to_string())?
 }

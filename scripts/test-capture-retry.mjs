@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import vm from 'node:vm';
+import ts from 'typescript';
+
+// Exercise the real button handlers with mocked hooks and native IPC, without opening windows.
+const require = createRequire(import.meta.url);
+const hooks = [];
+const effects = [];
+const listeners = new Set();
+const calls = [];
+const toasts = [];
+let cursor = 0;
+let delayRelease = false;
+const pendingReleases = [];
+const invoke = async (command, args) => {
+  calls.push({ command, args });
+  if (command === 'release_screen_capture' && delayRelease) {
+    await new Promise((resolve) => { pendingReleases.push(resolve); });
+  }
+};
+const react = {
+  useState(initial) {
+    const index = cursor++;
+    if (!(index in hooks)) hooks[index] = initial;
+    return [hooks[index], (value) => { hooks[index] = typeof value === 'function' ? value(hooks[index]) : value; }];
+  },
+  useRef(initial) {
+    const index = cursor++;
+    return hooks[index] ??= { current: initial };
+  },
+  useEffect(effect) { effects.push(effect); },
+};
+const source = readFileSync(new URL('../src/components/TotpQrTools.tsx', import.meta.url), 'utf8');
+const compiled = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const exports = {};
+vm.runInNewContext(compiled, {
+  exports, crypto: { randomUUID }, console, setTimeout, clearTimeout,
+  require(name) {
+    if (name === 'react') return react;
+    if (name === 'react/jsx-runtime') return require(name);
+    if (name === '@tauri-apps/api/core') return { invoke };
+    if (name === '@tauri-apps/api/event') return {
+      listen: async (_event, callback) => { listeners.add(callback); return () => listeners.delete(callback); },
+    };
+    if (name.endsWith('/toastStore')) return { useToastStore: () => ({ addToast: (...args) => toasts.push(args) }) };
+    return new Proxy({}, { get: (_target, key) => key === '__esModule' ? true : String(key) });
+  },
+});
+const tree = exports.TotpQrTools({ isEn: false, shareValue: '', shareLabel: '', onDetected: () => true });
+const cleanups = effects.map((effect) => effect()).filter(Boolean);
+function findCapture(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.props?.onClick?.name === 'handleScreenCapture') return node.props.onClick;
+  const children = node.props?.children;
+  for (const child of Array.isArray(children) ? children.flat(Infinity) : [children]) {
+    const handler = findCapture(child);
+    if (handler) return handler;
+  }
+  return null;
+}
+const click = findCapture(tree);
+assert.ok(click, 'capture button must exist');
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+const opens = () => calls.filter(({ command }) => command === 'open_screen_capture');
+const emit = (payload) => [...listeners].forEach((callback) => callback({ payload }));
+
+await click();
+const first = opens().at(-1).args;
+emit({ sessionId: first.sessionId, outcome: 'ready' });
+emit({ sessionId: first.sessionId, outcome: 'empty' });
+await click();
+const second = opens().at(-1).args;
+assert.equal(second.ownerId, first.ownerId, 'successful completion should reuse the warm window');
+assert.notEqual(second.sessionId, first.sessionId);
+emit({ sessionId: second.sessionId, outcome: 'error', value: '淡出并抓取屏幕：模拟错误' });
+await flush();
+assert.ok(toasts.at(-1)[0].includes('模拟错误'), 'show the actual error reason');
+await click();
+const retry = opens().at(-1).args;
+assert.notEqual(retry.ownerId, second.ownerId, 'failure must use a fresh native window label');
+emit({ sessionId: second.sessionId, outcome: 'error', value: 'late old error' });
+await click();
+assert.equal(opens().length, 3, 'late old events must not clear the active retry');
+emit({ sessionId: retry.sessionId, outcome: 'decoded', value: 'synthetic-test-key' });
+
+await click();
+const last = opens().at(-1).args;
+delayRelease = true;
+emit({ sessionId: last.sessionId, outcome: 'error', value: 'synthetic error' });
+const preparedBeforeClose = calls.filter(({ command }) => command === 'prepare_screen_capture').length;
+cleanups.forEach((cleanup) => cleanup());
+delayRelease = false;
+pendingReleases.forEach((resolve) => resolve());
+await flush();
+assert.equal(calls.filter(({ command }) => command === 'prepare_screen_capture').length, preparedBeforeClose,
+  'closing the form must cancel queued window preparation');
+assert.equal(listeners.size, 0);
+console.log('Capture retry lifecycle checks passed');

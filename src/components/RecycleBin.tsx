@@ -8,6 +8,7 @@ export function RecycleBin() {
   const { trashEntries, refreshAll, setConfirmDialog } = useAppStore();
   const { addToast } = useToastStore();
   const isEn = useAppStore((state) => state.settings.language === 'en');
+  const now = Date.now();
 
   const handleRestore = async (entry: Entry) => {
     try {
@@ -77,6 +78,12 @@ export function RecycleBin() {
                 {entry.username || entry.website || (isEn ? 'No account details' : '无账号信息')}
               </p>
             </div>
+            <span
+              className="shrink-0 rounded-lg bg-[rgba(192,200,216,0.08)] px-2 py-1 text-xs font-medium tabular-nums text-[var(--moon-dim)]"
+              title={isEn ? 'Days remaining before permanent deletion' : '距离永久删除的剩余天数'}
+            >
+              {getRemainingDays(entry.deleted_at, now)}{isEn ? ' days' : '天'}
+            </span>
           </div>
 
           <div className="mt-3 flex items-center gap-1.5 text-[11px] text-[var(--moon-faint)]">
@@ -109,6 +116,14 @@ export function RecycleBin() {
       ))}
     </div>
   );
+}
+
+function getRemainingDays(value: string | null | undefined, now: number): number | string {
+  if (!value) return '—';
+  const expiresAt = new Date(value.replace(' ', 'T'));
+  if (Number.isNaN(expiresAt.getTime())) return '—';
+  expiresAt.setDate(expiresAt.getDate() + 30);
+  return Math.max(0, Math.min(30, Math.ceil((expiresAt.getTime() - now) / 86_400_000)));
 }
 
 function formatDeletedAt(value: string | null | undefined, isEn: boolean): string {

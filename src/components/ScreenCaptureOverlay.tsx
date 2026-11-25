@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import jsQR from 'jsqr';
 
 interface ScreenCaptureFrame {
   width: number;
   height: number;
-  rgba: Uint8ClampedArray<ArrayBuffer>;
 }
 
 interface CaptureSelection {
@@ -23,8 +23,34 @@ interface ScreenCaptureInfo {
 }
 
 type CaptureOutcome = 'decoded' | 'empty' | 'cancelled' | 'error';
+const ownerId = new URLSearchParams(window.location.search).get('ownerId') || '';
 
 export function ScreenCaptureOverlay() {
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    const cleanup: Array<() => void> = [];
+    void (async () => {
+      try {
+        cleanup.push(await listen<string>('fallvault:screen-capture-start', ({ payload }) => {
+          if (!disposed) setSessionId(payload);
+        }));
+        cleanup.push(await listen<string>('fallvault:screen-capture-clear', ({ payload }) => {
+          if (!disposed) setSessionId((current) => current === payload ? null : current);
+        }));
+        if (!disposed) await invoke('screen_capture_loaded', { ownerId });
+      } catch (error) {
+        console.error('Unable to prepare capture overlay:', error);
+      } finally {
+        if (disposed) cleanup.forEach((unlisten) => unlisten());
+      }
+    })();
+    return () => { disposed = true; cleanup.forEach((unlisten) => unlisten()); };
+  }, []);
+  return sessionId ? <CaptureSession key={sessionId} sessionId={sessionId} /> : null;
+}
+
+function CaptureSession({ sessionId }: { sessionId: string }) {
   const [captureInfo, setCaptureInfo] = useState<ScreenCaptureInfo | null>(null);
   const isEn = captureInfo?.isEn ?? false;
   const [captureFrame, setCaptureFrame] = useState<ScreenCaptureFrame | null>(null);
@@ -36,7 +62,6 @@ export function ScreenCaptureOverlay() {
   const finishingRef = useRef(false);
 
   const releaseCaptureMemory = () => {
-    captureFrameRef.current?.rgba.fill(0);
     captureFrameRef.current = null;
     const canvas = captureCanvasRef.current;
     if (canvas) {
@@ -53,55 +78,76 @@ export function ScreenCaptureOverlay() {
   const finishCapture = async (outcome: CaptureOutcome, value: string | null = null) => {
     if (finishingRef.current) return;
     finishingRef.current = true;
-    releaseCaptureMemory();
     try {
-      await invoke('finish_screen_capture', { outcome, value });
+      await invoke('finish_screen_capture', { sessionId, outcome, value });
+      releaseCaptureMemory();
     } catch (error) {
       console.error('Failed to close screen capture overlay:', error);
+      finishingRef.current = false;
     }
   };
 
   useEffect(() => {
     let disposed = false;
     void (async () => {
+      let bytes: Uint8Array<ArrayBufferLike> | null = null;
+      let bitmap: ImageBitmap | null = null;
+      let stage = '读取截图会话';
       try {
-        const info = await invoke<ScreenCaptureInfo>('get_screen_capture_info');
+        const info = await invoke<ScreenCaptureInfo>('get_screen_capture_info', { sessionId });
         if (!info.width || !info.height) throw new Error('invalid screen capture dimensions');
         if (disposed) return;
         setCaptureInfo(info);
 
-        const response = await invoke<unknown>('capture_screen_region');
-        const bytes = response instanceof ArrayBuffer
+        stage = '淡出并抓取屏幕';
+        const response = await invoke<unknown>('capture_screen_region', { sessionId });
+        stage = '校验截图数据';
+        bytes = response instanceof ArrayBuffer
           ? new Uint8Array(response)
           : ArrayBuffer.isView(response)
             ? new Uint8Array(response.buffer, response.byteOffset, response.byteLength)
             : Array.isArray(response)
               ? new Uint8Array(response)
               : null;
-        if (!bytes || bytes.byteLength < 8) throw new Error('invalid in-memory screenshot');
+        if (!bytes || bytes.byteLength < 54 || bytes[0] !== 66 || bytes[1] !== 77) {
+          throw new Error('invalid in-memory screenshot');
+        }
 
         const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        const width = header.getUint32(0, true);
-        const height = header.getUint32(4, true);
-        const expectedLength = width * height * 4;
-        if (!width || !height || expectedLength !== bytes.byteLength - 8) {
+        const width = header.getInt32(18, true);
+        const height = -header.getInt32(22, true);
+        if (width !== info.width || height !== info.height || bytes.byteLength !== 54 + width * height * 4) {
           throw new Error('invalid in-memory screenshot dimensions');
         }
 
-        const rgba = new Uint8ClampedArray(expectedLength);
-        rgba.set(bytes.subarray(8));
+        stage = '解码截图位图';
+        bitmap = await createImageBitmap(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'image/bmp' }));
         bytes.fill(0);
-        if (disposed) {
-          rgba.fill(0);
-          return;
-        }
+        bytes = null;
+        if (disposed) return;
+        stage = '绘制截图';
+        const canvas = captureCanvasRef.current;
+        if (!canvas) throw new Error('capture canvas unavailable');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        if (!context) throw new Error('capture canvas unavailable');
+        context.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        bitmap = null;
 
-        const frame = { width, height, rgba };
+        const frame = { width, height };
         captureFrameRef.current = frame;
         setCaptureFrame(frame);
+        // Draw and show in the same async flow, without another React effect round trip.
+        stage = '显示框选窗口';
+        await invoke('show_screen_capture', { sessionId });
       } catch (error) {
         console.error('Unable to prepare screen capture:', error);
-        if (!disposed) await finishCapture('error');
+        if (!disposed) await finishCapture('error', `${stage}：${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        bytes?.fill(0);
+        bitmap?.close();
       }
     })();
 
@@ -110,30 +156,6 @@ export function ScreenCaptureOverlay() {
       releaseCaptureMemory();
     };
   }, []);
-
-  useEffect(() => {
-    const canvas = captureCanvasRef.current;
-    if (!captureFrame || !canvas) return;
-    canvas.width = captureFrame.width;
-    canvas.height = captureFrame.height;
-    const context = canvas.getContext('2d');
-    if (!context) {
-      void finishCapture('error');
-      return;
-    }
-    context.putImageData(
-      new ImageData(captureFrame.rgba, captureFrame.width, captureFrame.height),
-      0,
-      0,
-    );
-
-    // This dedicated window is still hidden. Show it only after the screenshot
-    // and selection UI have been committed, so no application frame can flash.
-    void invoke('show_screen_capture').catch((error) => {
-      console.error('Failed to show screen capture overlay:', error);
-      void finishCapture('error');
-    });
-  }, [captureFrame]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -216,8 +238,9 @@ export function ScreenCaptureOverlay() {
     try {
       if (!sourceCanvas) throw new Error('capture canvas unavailable');
       const cropCanvas = document.createElement('canvas');
-      cropCanvas.width = sourceWidth;
-      cropCanvas.height = sourceHeight;
+      const scale = Math.min(1, 1600 / Math.max(sourceWidth, sourceHeight));
+      cropCanvas.width = Math.max(1, Math.round(sourceWidth * scale));
+      cropCanvas.height = Math.max(1, Math.round(sourceHeight * scale));
       const context = cropCanvas.getContext('2d', { willReadFrequently: true });
       if (!context) throw new Error('capture crop unavailable');
       context.drawImage(
@@ -228,18 +251,17 @@ export function ScreenCaptureOverlay() {
         sourceHeight,
         0,
         0,
-        sourceWidth,
-        sourceHeight,
+        cropCanvas.width,
+        cropCanvas.height,
       );
-      const imageData = context.getImageData(0, 0, sourceWidth, sourceHeight);
-      const pixels = new Uint8ClampedArray(imageData.data.length);
-      pixels.set(imageData.data);
-      decoded = jsQR(pixels, sourceWidth, sourceHeight, { inversionAttempts: 'attemptBoth' })?.data || null;
-      pixels.fill(0);
-      imageData.data.fill(0);
-      context.clearRect(0, 0, sourceWidth, sourceHeight);
-      cropCanvas.width = 1;
-      cropCanvas.height = 1;
+      const imageData = context.getImageData(0, 0, cropCanvas.width, cropCanvas.height);
+      try {
+        decoded = jsQR(imageData.data, cropCanvas.width, cropCanvas.height, { inversionAttempts: 'attemptBoth' })?.data || null;
+      } finally {
+        imageData.data.fill(0);
+        cropCanvas.width = 1;
+        cropCanvas.height = 1;
+      }
     } catch (error) {
       console.error('TOTP in-memory crop failed:', error);
     }

@@ -332,8 +332,8 @@ export function SettingsPanel() {
         const res = await exportVault(backupPwd, filePath);
         addToast(
           isEn
-            ? `Backup saved (${res.exported} entries${res.attachments ? `, ${res.attachments} attachments` : ''})`
-            : `备份成功（${res.exported} 个账号${res.attachments ? `，${res.attachments} 个附件` : ''}）`,
+            ? `Saved ${res.exported} entries and ${res.attachments} attachments. Keep the .fvault file and objects folder together.`
+            : `备份成功（${res.exported} 个账号，${res.attachments} 个附件）。请将 .fvault 与 objects 文件夹一起保存。`,
           'success'
         );
       } else {
@@ -352,11 +352,16 @@ export function SettingsPanel() {
           });
           if (!filePath || typeof filePath !== 'string') return;
         }
+        const { confirm } = await import('@tauri-apps/plugin-dialog');
+        if (!await confirm(isEn
+          ? 'New snapshots replace the current vault, including trash, order, history and appearance. Legacy backups are merged. Keep a backup of your current vault before continuing.'
+          : '新版完整快照将替换当前保险库，恢复回收站、排序、密码历史及外观；旧版备份仍采用合并。请确认已保存当前需要保留的数据。',
+          { title: isEn ? 'Restore backup' : '恢复备份', kind: 'warning' })) return;
         const res = await restoreVault(backupPwd, filePath);
         addToast(
           isEn
-            ? `Restored ${res.newEntries} entries (skipped ${res.skippedEntries} duplicates)`
-            : `恢复完成：新增 ${res.newEntries} 个账号（跳过 ${res.skippedEntries} 个重复）`,
+            ? (res.fullSnapshot ? `Full snapshot restored (${res.entries} entries)` : `Restored ${res.newEntries} entries (skipped ${res.skippedEntries} duplicates)`)
+            : (res.fullSnapshot ? `完整快照恢复成功（${res.entries} 个账号，含回收站）` : `恢复完成：新增 ${res.newEntries} 个账号（跳过 ${res.skippedEntries} 个重复）`),
           'success'
         );
         useAppStore.getState().refreshAll();
@@ -1272,6 +1277,7 @@ export function SettingsPanel() {
                       token,
                       repo: cfg.repo,
                       dataDir,
+                      backupPath: made,
                       maxBackups: cfg.maxBackups,
                     });
                     const nextLastBackup = { repo: cfg.repo, time: new Date().toLocaleString() };
@@ -1298,23 +1304,12 @@ export function SettingsPanel() {
                     const { invoke } = await import('@tauri-apps/api/core');
                     const token = await invoke<string>('github_cred_get', { label: cfg.tokenLabel });
                     const { open } = await import('@tauri-apps/plugin-dialog');
-                    const res = await invoke<{ files: { filename: string; content: string }[] }>('github_download_backup', { token, repo: cfg.repo });
-                    if (!res.files || res.files.length === 0) { addToast(isEn ? 'No backups found' : '仓库里没有备份', 'warning'); return; }
-                    // 让用户选一个文件夹，把所有备份写进去
+                    // Download raw data directly to disk; objects are shared by
+                    // all downloaded snapshots and never sent through JS/base64.
                     const dir = await open({ directory: true, title: isEn ? 'Select folder to save all backups' : '选择保存所有备份的文件夹' });
                     if (!dir || typeof dir !== 'string') { addToast(isEn ? 'Cancelled' : '已取消保存', 'info'); return; }
-                    const { writeFile, mkdir } = await import('@tauri-apps/plugin-fs');
-                    const { join } = await import('@tauri-apps/api/path');
-                    await mkdir(dir, { recursive: true });
-                    let ok = 0;
-                    for (const file of res.files) {
-                      // Windows 文件名不允许冒号，落地时把 : 换成 -
-                      const safeName = file.filename.replace(/:/g, '-');
-                      const bin = Uint8Array.from(atob(file.content), (char) => char.charCodeAt(0));
-                      await writeFile(await join(dir, safeName), bin);
-                      ok++;
-                    }
-                    addToast((isEn ? `Saved ${ok} backups to ` : `已保存 ${ok} 个备份到 `) + dir, 'success');
+                    const res = await invoke<{ files: string[]; objects: number }>('github_download_backup', { token, repo: cfg.repo, directory: dir });
+                    addToast((isEn ? `Saved ${res.files.length} backups with attachments to ` : `已保存 ${res.files.length} 个备份及附件到 `) + dir, 'success');
                   } catch (e: any) {
                     addToast(isEn ? `Download failed: ${String(e)}` : `下载失败：${String(e)}`, 'error');
                   } finally { setGhBusy(false); }
@@ -1375,13 +1370,14 @@ export function SettingsPanel() {
                   <li>{isEn ? 'Under "GitHub connection", click "+ Add token", enter a name and paste the PAT, then save it. The token stays in Windows Credential Manager.' : '在「GitHub 连接配置」中点「+ 添加令牌」，输入名称并粘贴 PAT 后保存。令牌只存入 Windows 凭据管理器。'}</li>
                   <li>{isEn ? 'Select the saved token, list your repositories, then select the private backup repo. The selection is saved automatically and shared by auto and manual backups.' : '选择已保存令牌，点「获取我的仓库」，再选择私有备份仓库。选择后会自动保存，自动和手动备份共用此配置。'}</li>
                   <li>{isEn ? 'Set an interval and enable auto backup, or use "Back up now" and "Download backups" under Manual operations.' : '设置间隔后开启自动备份，或在「手动操作」中使用「立即备份」和「下载备份」。'}</li>
+                  <li>{isEn ? 'Download includes the shared objects folder. Keep it beside the .fvault snapshots when transferring to another computer. Restore with the password used when the backup was created.' : '下载时会一起保存共享 objects 文件夹。换电脑时请将它与 .fvault 快照一起携带，并用生成备份时的密码恢复。'}</li>
                 </ol>
               </section>
             </div>
             <div className="mt-4 p-3 rounded-xl text-[11px] leading-relaxed" style={{ background: 'rgba(212,112,112,0.1)', color: '#D47070' }}>
               {isEn
-                ? 'Your token is stored only in the Windows Credential Manager on this PC and is NEVER uploaded. The master password is also NEVER uploaded — only the already-encrypted .fvault file syncs.'
-                : '令牌只存在本机的 Windows 凭据管理器里，绝不上传；主密码也绝不上传，同步的只是已经加密好的 .fvault 文件。'}
+                ? 'Tokens stay in Windows Credential Manager and the master password is never uploaded. Snapshots and attachment chunks are encrypted before upload. Retention counts snapshots; shared objects and Git history can retain older data.'
+                : '令牌只存在本机 Windows 凭据管理器，主密码不上传。账号快照和附件分块均先加密再上传。保留份数针对账号快照，共享附件分块及 Git 历史可能保留更早的数据。'}
             </div>
           </div>
         </div>
@@ -1485,14 +1481,14 @@ export function SettingsPanel() {
             {backupAction === 'export' ? (
               <p className="text-xs text-[var(--moon-faint)] mb-4 leading-relaxed">
                 {isEn
-                  ? 'Create an encrypted .fvault backup with a password. It contains all entries, folders, tags and attachments.'
-                  : '用备份密码生成加密 .fvault 文件，包含所有账号、分类、标签和附件。整个文件只有用密码才能解开。'}
+                  ? 'Create a full encrypted snapshot, including trash, history, order and appearance. Attachments and local media are encrypted separately and deduplicated. Keep the .fvault file and its sibling objects folder together.'
+                  : '生成完整加密快照，包含账号、回收站、密码历史、排序及外观。附件与本地壁纸、图标独立加密并去重。迁移时必须同时携带 .fvault 文件及同级 objects 文件夹。'}
               </p>
             ) : (
               <p className="text-xs text-[var(--moon-faint)] mb-4 leading-relaxed">
                 {isEn
-                  ? 'Choose a .fvault backup file and enter its password to merge it back. Duplicate entries are skipped.'
-                  : '选择 .fvault 备份文件并输入它的密码，合并回保险库。重复的账号会自动跳过。'}
+                  ? 'New snapshots replace the current vault after file verification. Legacy backups are merged. Keep the objects folder beside the .fvault file. Local paths and credentials remain specific to this computer.'
+                  : '新版快照会先校验全部附件，再完整替换当前保险库；回收站恢复后有 30 天保护期。旧版备份仍合并导入。请将 objects 文件夹放在 .fvault 同级。数据路径和凭据保持本机配置。'}
               </p>
             )}
 
@@ -1500,8 +1496,8 @@ export function SettingsPanel() {
               {backupAction === 'import' && (
                 <div className="text-[11px] rounded-lg px-2.5 py-2 bg-[rgba(125,211,192,0.08)] text-[var(--mint)] leading-relaxed">
                   {isEn
-                    ? 'Tip: .fvault backups are encrypted with your master (lock) password. Enter that password to restore.'
-                    : '提示：.fvault 备份是用你的主密码（即软件锁定密码）加密的，请输入该密码来恢复。'}
+                    ? 'Use the password set when this backup was created (automatic backups use the master password at that time). Your current master password stays unchanged.'
+                    : '请输入生成该备份时的备份密码；自动备份使用当时的主密码。恢复后仍使用当前电脑的主密码解锁。'}
                 </div>
               )}
               <input

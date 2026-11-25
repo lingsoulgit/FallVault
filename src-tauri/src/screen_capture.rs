@@ -1,10 +1,9 @@
 use crate::autofill::AutofillState;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use tauri::{ipc::Response, AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
-
-#[cfg(target_os = "windows")]
 use std::{thread, time::Duration};
+use tauri::{ipc::Response, AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Gdi::{
@@ -12,12 +11,156 @@ use windows_sys::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, BITMAPINFO, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
 };
 
-const CAPTURE_WINDOW_LABEL: &str = "screen-capture";
 const CAPTURE_RESULT_EVENT: &str = "fallvault:screen-capture-result";
+
+#[cfg(target_os = "windows")]
+struct FadeOpacity {
+    hwnd: isize,
+    was_layered: bool,
+    attributes: Option<(u32, u8, u32)>,
+}
+
+#[cfg(target_os = "windows")]
+impl FadeOpacity {
+    fn new(hwnd: isize) -> Result<Self, String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let was_layered = style & WS_EX_LAYERED as isize != 0;
+            let (mut color, mut alpha, mut flags) = (0, 255, 0);
+            let attributes = if was_layered
+                && GetLayeredWindowAttributes(hwnd, &mut color, &mut alpha, &mut flags) != 0
+            {
+                Some((color, alpha, flags))
+            } else {
+                // The opaque main window can have WS_EX_LAYERED without initialized attributes.
+                // Initialize them rather than making every subsequent capture fail on the read.
+                windows_sys::Win32::Foundation::SetLastError(0);
+                if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as isize) == 0
+                    && windows_sys::Win32::Foundation::GetLastError() != 0
+                {
+                    return Err(format!(
+                        "无法初始化窗口淡出：{}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                None
+            };
+            Ok(Self {
+                hwnd,
+                was_layered,
+                attributes,
+            })
+        }
+    }
+
+    fn set_alpha(&self, alpha: u8) -> Result<(), String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
+        let (color, initial_alpha, flags) = self.attributes.unwrap_or((0, 255, 0));
+        unsafe {
+            if SetLayeredWindowAttributes(
+                self.hwnd,
+                color,
+                ((alpha as u16 * initial_alpha as u16) / 255) as u8,
+                flags | LWA_ALPHA,
+            ) == 0
+            {
+                return Err(format!(
+                    "无法设置窗口透明度：{}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for FadeOpacity {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            // Restore while hidden, including error paths, so the main window can show normally.
+            if self.was_layered {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
+                let (color, alpha, flags) = self.attributes.unwrap_or((0, 255, LWA_ALPHA));
+                SetLayeredWindowAttributes(self.hwnd, color, alpha, flags);
+            } else {
+                SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA);
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as isize));
+            }
+        }
+    }
+}
+
+fn fade_alpha(step: u32) -> u8 {
+    let remaining = 1.0 - step.min(10) as f64 / 10.0;
+    (255.0 * remaining * remaining).round() as u8
+}
+
+#[cfg(target_os = "windows")]
+fn fade_main_before_capture(app: &AppHandle, session_id: &str) -> Result<(), String> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let fade_app = app.clone();
+    let session_id = session_id.to_string();
+    // Change compositor opacity without AnimateWindow's legacy window snapshot.
+    app.run_on_main_thread(move || {
+        let result = (|| -> Result<(), String> {
+            let is_active = || {
+                fade_app
+                    .state::<Arc<ScreenCaptureState>>()
+                    .info
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|info| info.session_id == session_id)
+            };
+            if !is_active() {
+                return Err("截图会话已结束".into());
+            }
+            let window = fade_app.get_webview_window("main").ok_or("找不到主窗口")?;
+            let hwnd = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+            let opacity = FadeOpacity::new(hwnd)?;
+            for step in 0..=10 {
+                if !is_active() {
+                    drop(opacity);
+                    restore_main_window(&fade_app);
+                    return Err("截图会话已结束".into());
+                }
+                opacity.set_alpha(fade_alpha(step))?;
+                if step < 10 {
+                    thread::sleep(Duration::from_millis(16));
+                }
+            }
+            window.hide().map_err(|error| error.to_string())?;
+            drop(opacity);
+            if !is_active() {
+                restore_main_window(&fade_app);
+                return Err("截图会话已结束".into());
+            }
+            Ok(())
+        })();
+        let _ = sender.send(result);
+    })
+    .map_err(|error| error.to_string())?;
+    receiver
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "主窗口淡出超时".to_string())??;
+    unsafe {
+        if windows_sys::Win32::Graphics::Dwm::DwmFlush() < 0 {
+            return Err("无法同步桌面画面".into());
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenCaptureInfo {
+    session_id: String,
+    owner_id: String,
+    ready: bool,
     pub is_en: bool,
     x: i32,
     y: i32,
@@ -28,13 +171,224 @@ pub struct ScreenCaptureInfo {
 #[derive(Default)]
 pub struct ScreenCaptureState {
     info: Mutex<Option<ScreenCaptureInfo>>,
+    prepared: Mutex<Option<(String, bool)>>,
+    released_owners: Mutex<VecDeque<String>>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PreparationClaim {
+    Reuse,
+    Create(Option<String>),
+}
+
+fn claim_preparation(
+    state: &ScreenCaptureState,
+    owner_id: &str,
+) -> Result<PreparationClaim, String> {
+    let released = state.released_owners.lock().unwrap();
+    if released.iter().any(|id| id == owner_id) {
+        return Err("截图表单已关闭".into());
+    }
+    let session = state.info.lock().unwrap();
+    if session
+        .as_ref()
+        .is_some_and(|info| info.owner_id != owner_id)
+    {
+        return Err("截图准备请求已过期".into());
+    }
+    let mut prepared = state.prepared.lock().unwrap();
+    if prepared.as_ref().is_some_and(|(id, _)| id == owner_id) {
+        return Ok(PreparationClaim::Reuse);
+    }
+    // The active capture owns preparation; an orphaned warm window must not block it.
+    let previous = prepared
+        .replace((owner_id.to_string(), false))
+        .map(|(id, _)| id);
+    Ok(PreparationClaim::Create(previous))
+}
+
+fn retire_owner(state: &ScreenCaptureState, owner_id: &str) {
+    let mut released = state.released_owners.lock().unwrap();
+    if !released.iter().any(|id| id == owner_id) {
+        released.push_back(owner_id.to_string());
+    }
+    // Bound close tokens while rejecting delayed preparation from recently closed forms.
+    while released.len() > 128 {
+        released.pop_front();
+    }
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScreenCaptureResult {
+    session_id: String,
     outcome: String,
     value: Option<String>,
+}
+
+fn capture_label(session_id: &str) -> String {
+    format!("screen-capture-{session_id}")
+}
+
+// Taking the session first makes late callbacks and repeated cleanup harmless.
+fn take_session(state: &ScreenCaptureState, session_id: &str) -> Option<ScreenCaptureInfo> {
+    let mut info = state.info.lock().unwrap();
+    if info
+        .as_ref()
+        .is_some_and(|info| info.session_id == session_id)
+    {
+        info.take()
+    } else {
+        None
+    }
+}
+
+fn take_prepared(state: &ScreenCaptureState, owner_id: &str) -> Option<(String, bool)> {
+    let mut prepared = state.prepared.lock().unwrap();
+    if prepared.as_ref().is_some_and(|(id, _)| id == owner_id) {
+        prepared.take()
+    } else {
+        None
+    }
+}
+
+fn end_capture(
+    app: &AppHandle,
+    session_id: &str,
+    outcome: String,
+    value: Option<String>,
+) -> Result<(), String> {
+    let Some(info) = take_session(&app.state::<Arc<ScreenCaptureState>>(), session_id) else {
+        return Ok(());
+    };
+    if outcome == "error" {
+        take_prepared(&app.state::<Arc<ScreenCaptureState>>(), &info.owner_id);
+    }
+    let close_result = if let Some(window) = app.get_webview_window(&capture_label(&info.owner_id))
+    {
+        let _ = window.hide();
+        if outcome == "error" {
+            window.destroy().map_err(|error| error.to_string())
+        } else {
+            window
+                .emit("fallvault:screen-capture-clear", session_id)
+                .map_err(|error| error.to_string())
+        }
+    } else {
+        Ok(())
+    };
+    restore_main_window(app);
+    *app.state::<Arc<AutofillState>>().busy.lock().unwrap() = false;
+    app.emit_to(
+        "main",
+        CAPTURE_RESULT_EVENT,
+        ScreenCaptureResult {
+            session_id: session_id.to_string(),
+            outcome,
+            value,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    close_result
+}
+
+#[tauri::command]
+pub async fn prepare_screen_capture(app: AppHandle, owner_id: String) -> Result<(), String> {
+    if owner_id.is_empty()
+        || owner_id.len() > 64
+        || !owner_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err("截图窗口标识无效".into());
+    }
+    let claim = claim_preparation(&app.state::<Arc<ScreenCaptureState>>(), &owner_id)?;
+    match claim {
+        PreparationClaim::Reuse => return Ok(()),
+        PreparationClaim::Create(Some(previous)) => {
+            if let Some(window) = app.get_webview_window(&capture_label(&previous)) {
+                let _ = window.hide();
+                if let Err(error) = window.destroy() {
+                    take_prepared(&app.state::<Arc<ScreenCaptureState>>(), &owner_id);
+                    return Err(format!("清理旧截图窗口：{error}"));
+                }
+            }
+        }
+        PreparationClaim::Create(None) => {}
+    }
+    let result = WebviewWindowBuilder::new(
+        &app,
+        capture_label(&owner_id),
+        WebviewUrl::App(format!("capture.html?ownerId={owner_id}").into()),
+    )
+    .title("FallVault Screen Capture")
+    .decorations(false)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .closable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .focused(false)
+    .build();
+    let state = app.state::<Arc<ScreenCaptureState>>();
+    match result {
+        Ok(window) => {
+            if !state
+                .prepared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(id, _)| id == &owner_id)
+            {
+                let _ = window.destroy();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let mut prepared = state.prepared.lock().unwrap();
+            if prepared.as_ref().is_some_and(|(id, _)| id == &owner_id) {
+                prepared.take();
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+pub fn screen_capture_loaded(app: AppHandle, owner_id: String) -> Result<(), String> {
+    let state = app.state::<Arc<ScreenCaptureState>>();
+    let mut prepared = state.prepared.lock().unwrap();
+    let (_, loaded) = prepared
+        .as_mut()
+        .filter(|(id, _)| id == &owner_id)
+        .ok_or("截图窗口已释放")?;
+    *loaded = true;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn release_screen_capture(app: AppHandle, owner_id: String) -> Result<(), String> {
+    retire_owner(&app.state::<Arc<ScreenCaptureState>>(), &owner_id);
+    let session = app
+        .state::<Arc<ScreenCaptureState>>()
+        .info
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|info| info.owner_id == owner_id)
+        .map(|info| info.session_id.clone());
+    if let Some(session) = session {
+        let _ = end_capture(&app, &session, "cancelled".into(), None);
+    }
+    if take_prepared(&app.state::<Arc<ScreenCaptureState>>(), &owner_id).is_none() {
+        return Ok(());
+    }
+    if let Some(window) = app.get_webview_window(&capture_label(&owner_id)) {
+        window.destroy().map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn restore_main_window(app: &AppHandle) {
@@ -46,15 +400,13 @@ fn restore_main_window(app: &AppHandle) {
 }
 
 #[cfg(target_os = "windows")]
-fn capture_monitor_rgba(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>, String> {
+fn capture_monitor_bmp(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("屏幕尺寸无效".to_string());
     }
 
-    let byte_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| "屏幕截图尺寸过大".to_string())?;
+    let header = bmp_header(width, height)?;
+    let byte_len = u32::from_le_bytes(header[2..6].try_into().unwrap()) as usize;
 
     unsafe {
         let screen_dc = GetDC(0);
@@ -105,13 +457,14 @@ fn capture_monitor_rgba(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u
         bitmap_info.bmiHeader.biBitCount = 32;
         bitmap_info.bmiHeader.biCompression = BI_RGB;
 
-        let mut rgba = vec![0u8; byte_len];
+        let mut bmp = vec![0u8; byte_len];
+        bmp[..54].copy_from_slice(&header);
         let scan_lines = GetDIBits(
             memory_dc,
             bitmap,
             0,
             height,
-            rgba.as_mut_ptr().cast(),
+            bmp.as_mut_ptr().add(54).cast(),
             &mut bitmap_info,
             DIB_RGB_COLORS,
         );
@@ -121,17 +474,35 @@ fn capture_monitor_rgba(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u
         ReleaseDC(0, screen_dc);
 
         if scan_lines != height as i32 {
-            rgba.fill(0);
+            bmp.fill(0);
             return Err("无法读取截图像素".to_string());
         }
 
-        // GDI 返回 BGRA；转换成浏览器 ImageData 使用的 RGBA，并强制设为不透明。
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        Ok(rgba)
+        // BI_RGB BMP accepts GDI's BGRX directly; let the browser decode it natively.
+        Ok(bmp)
     }
+}
+
+fn bmp_header(width: u32, height: u32) -> Result<[u8; 54], String> {
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("屏幕尺寸无效".into());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("屏幕截图尺寸过大")?;
+    let total = pixels.checked_add(54).ok_or("屏幕截图尺寸过大")?;
+    let mut header = [0u8; 54];
+    header[..2].copy_from_slice(b"BM");
+    header[2..6].copy_from_slice(&total.to_le_bytes());
+    header[10..14].copy_from_slice(&54u32.to_le_bytes());
+    header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    header[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+    header[22..26].copy_from_slice(&(-(height as i32)).to_le_bytes());
+    header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    header[28..30].copy_from_slice(&32u16.to_le_bytes());
+    header[34..38].copy_from_slice(&pixels.to_le_bytes());
+    Ok(header)
 }
 
 #[tauri::command]
@@ -140,7 +511,26 @@ pub async fn open_screen_capture(
     autofill_state: State<'_, Arc<AutofillState>>,
     capture_state: State<'_, Arc<ScreenCaptureState>>,
     is_en: bool,
+    session_id: String,
+    owner_id: String,
 ) -> Result<(), String> {
+    if session_id.is_empty()
+        || session_id.len() > 64
+        || !session_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err("截图会话无效".into());
+    }
+    let previous = capture_state
+        .info
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|info| info.session_id.clone());
+    if let Some(previous) = previous {
+        end_capture(&app, &previous, "cancelled".into(), None)?;
+    }
     let main_window = app
         .get_webview_window("main")
         .ok_or_else(|| "找不到主窗口".to_string())?;
@@ -155,16 +545,10 @@ pub async fn open_screen_capture(
     // 截图和框选期间屏蔽自动填充热键，避免用户拖动时误触发。
     let state = autofill_state.inner().clone();
     *state.busy.lock().unwrap() = true;
-    if let Err(error) = main_window.hide() {
-        *state.busy.lock().unwrap() = false;
-        return Err(error.to_string());
-    }
-
-    if let Some(stale_window) = app.get_webview_window(CAPTURE_WINDOW_LABEL) {
-        let _ = stale_window.destroy();
-    }
-
     *capture_state.inner().info.lock().unwrap() = Some(ScreenCaptureInfo {
+        session_id: session_id.clone(),
+        owner_id: owner_id.clone(),
+        ready: false,
         is_en,
         x: position.x,
         y: position.y,
@@ -172,46 +556,100 @@ pub async fn open_screen_capture(
         height: size.height,
     });
 
-    let capture_window = match WebviewWindowBuilder::new(
-        &app,
-        CAPTURE_WINDOW_LABEL,
-        WebviewUrl::App("index.html".into()),
-    )
-    .title("FallVault Screen Capture")
-    .decorations(false)
-    .resizable(false)
-    .maximizable(false)
-    .minimizable(false)
-    .closable(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .visible(false)
-    .focused(false)
-    .build()
-    {
-        Ok(window) => window,
-        Err(error) => {
-            *capture_state.inner().info.lock().unwrap() = None;
-            restore_main_window(&app);
-            *state.busy.lock().unwrap() = false;
-            return Err(error.to_string());
+    let watchdog_app = app.clone();
+    let watchdog_id = session_id.clone();
+    thread::spawn(move || {
+        for tick in 0..1800 {
+            thread::sleep(Duration::from_millis(100));
+            let expired = {
+                let state = watchdog_app.state::<Arc<ScreenCaptureState>>();
+                let info = state.info.lock().unwrap();
+                let Some(info) = info.as_ref().filter(|info| info.session_id == watchdog_id) else {
+                    return;
+                };
+                (!info.ready && tick >= 119) || tick == 1799
+            };
+            if expired {
+                let _ = end_capture(
+                    &watchdog_app,
+                    &watchdog_id,
+                    "error".into(),
+                    Some("截图会话超时，已清理截图窗口".into()),
+                );
+                return;
+            }
         }
-    };
+    });
 
+    if let Err(error) = prepare_screen_capture(app.clone(), owner_id.clone()).await {
+        let _ = end_capture(
+            &app,
+            &session_id,
+            "error".into(),
+            Some(format!("准备截图窗口：{error}")),
+        );
+        return Err(error);
+    }
+    let wait_app = app.clone();
+    let wait_owner = owner_id.clone();
+    let loaded = tauri::async_runtime::spawn_blocking(move || {
+        for _ in 0..1200 {
+            let state = wait_app.state::<Arc<ScreenCaptureState>>();
+            match state.prepared.lock().unwrap().as_ref() {
+                Some((id, true)) if id == &wait_owner => return true,
+                Some((id, _)) if id == &wait_owner => {}
+                _ => return false,
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if !loaded {
+        let _ = end_capture(
+            &app,
+            &session_id,
+            "error".into(),
+            Some("截图页面未能完成加载".into()),
+        );
+        return Err("截图窗口准备超时".into());
+    }
+    let capture_window = app
+        .get_webview_window(&capture_label(&owner_id))
+        .ok_or("找不到截图窗口")?;
+
+    if !capture_state
+        .info
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|info| info.session_id == session_id)
+    {
+        return Err("截图准备超时".into());
+    }
     if let Err(error) = capture_window.set_position(position) {
-        let _ = capture_window.destroy();
-        *capture_state.inner().info.lock().unwrap() = None;
-        restore_main_window(&app);
-        *state.busy.lock().unwrap() = false;
+        let _ = end_capture(
+            &app,
+            &session_id,
+            "error".into(),
+            Some(format!("定位截图窗口：{error}")),
+        );
         return Err(error.to_string());
     }
     if let Err(error) = capture_window.set_size(size) {
-        let _ = capture_window.destroy();
-        *capture_state.inner().info.lock().unwrap() = None;
-        restore_main_window(&app);
-        *state.busy.lock().unwrap() = false;
+        let _ = end_capture(
+            &app,
+            &session_id,
+            "error".into(),
+            Some(format!("调整截图窗口：{error}")),
+        );
         return Err(error.to_string());
     }
+
+    capture_window
+        .emit("fallvault:screen-capture-start", &session_id)
+        .map_err(|error| error.to_string())?;
 
     Ok(())
 }
@@ -219,6 +657,7 @@ pub async fn open_screen_capture(
 #[tauri::command]
 pub fn get_screen_capture_info(
     capture_state: State<'_, Arc<ScreenCaptureState>>,
+    session_id: String,
 ) -> Result<ScreenCaptureInfo, String> {
     capture_state
         .inner()
@@ -226,12 +665,15 @@ pub fn get_screen_capture_info(
         .lock()
         .unwrap()
         .clone()
+        .filter(|info| info.session_id == session_id)
         .ok_or_else(|| "找不到截图会话".to_string())
 }
 
 #[tauri::command]
 pub async fn capture_screen_region(
+    app: AppHandle,
     capture_state: State<'_, Arc<ScreenCaptureState>>,
+    session_id: String,
 ) -> Result<Response, String> {
     let info = capture_state
         .inner()
@@ -239,6 +681,7 @@ pub async fn capture_screen_region(
         .lock()
         .unwrap()
         .clone()
+        .filter(|info| info.session_id == session_id)
         .ok_or_else(|| "找不到截图会话".to_string())?;
     let (x, y, width, height) = (info.x, info.y, info.width, info.height);
     if width == 0 || height == 0 {
@@ -246,10 +689,11 @@ pub async fn capture_screen_region(
     }
 
     #[cfg(target_os = "windows")]
+    let fade_session_id = session_id.clone();
+    #[cfg(target_os = "windows")]
     let capture_result = match tauri::async_runtime::spawn_blocking(move || {
-        // 独立截图窗口仍保持隐藏；稍等桌面合成完成后直接读取当前显示器。
-        thread::sleep(Duration::from_millis(80));
-        capture_monitor_rgba(x, y, width, height)
+        fade_main_before_capture(&app, &fade_session_id)?;
+        capture_monitor_bmp(x, y, width, height)
     })
     .await
     {
@@ -260,53 +704,187 @@ pub async fn capture_screen_region(
     #[cfg(not(target_os = "windows"))]
     let capture_result: Result<Vec<u8>, String> = Err("区域截图目前仅支持 Windows".to_string());
 
-    let mut rgba = capture_result?;
+    let mut bmp = capture_result?;
+    if !capture_state
+        .info
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|info| info.session_id == session_id)
+    {
+        bmp.fill(0);
+        return Err("截图会话已结束".into());
+    }
 
-    // 使用原始 IPC 二进制响应：前 8 字节为宽高，其余为 RGBA。
+    // Send an in-memory BMP, avoiding the debug build's full-screen pixel conversion loop.
     // 全程只在内存中传递，不调用系统截图工具，也不写入剪贴板或磁盘。
-    let mut payload = Vec::with_capacity(8 + rgba.len());
-    payload.extend_from_slice(&width.to_le_bytes());
-    payload.extend_from_slice(&height.to_le_bytes());
-    payload.extend_from_slice(&rgba);
-    rgba.fill(0);
-    Ok(Response::new(payload))
+    Ok(Response::new(bmp))
 }
 
 #[tauri::command]
-pub fn show_screen_capture(app: AppHandle) -> Result<(), String> {
+pub async fn show_screen_capture(app: AppHandle, session_id: String) -> Result<(), String> {
+    {
+        let state = app.state::<Arc<ScreenCaptureState>>();
+        let mut info = state.info.lock().unwrap();
+        let info = info
+            .as_mut()
+            .filter(|info| info.session_id == session_id)
+            .ok_or("截图会话已结束")?;
+        if info.ready {
+            return Ok(());
+        }
+    }
+    let owner_id = app
+        .state::<Arc<ScreenCaptureState>>()
+        .info
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|info| info.session_id == session_id)
+        .map(|info| info.owner_id.clone())
+        .ok_or("截图会话已结束")?;
     let window = app
-        .get_webview_window(CAPTURE_WINDOW_LABEL)
+        .get_webview_window(&capture_label(&owner_id))
         .ok_or_else(|| "找不到截图窗口".to_string())?;
 
     window.show().map_err(|error| error.to_string())?;
     let _ = window.set_focus();
+    if let Some(info) = app
+        .state::<Arc<ScreenCaptureState>>()
+        .info
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|info| info.session_id == session_id)
+    {
+        info.ready = true;
+    }
+    app.emit_to(
+        "main",
+        CAPTURE_RESULT_EVENT,
+        ScreenCaptureResult {
+            session_id,
+            outcome: "ready".into(),
+            value: None,
+        },
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
 #[tauri::command]
-pub fn finish_screen_capture(
+pub async fn finish_screen_capture(
     app: AppHandle,
-    autofill_state: State<'_, Arc<AutofillState>>,
-    capture_state: State<'_, Arc<ScreenCaptureState>>,
+    session_id: String,
     outcome: String,
     value: Option<String>,
 ) -> Result<(), String> {
-    let capture_window = app.get_webview_window(CAPTURE_WINDOW_LABEL);
-    if let Some(window) = capture_window.as_ref() {
-        let _ = window.hide();
+    end_capture(&app, &session_id, outcome, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_capture_replaces_orphaned_preparation_and_rejects_late_old_requests() {
+        let state = ScreenCaptureState::default();
+        *state.prepared.lock().unwrap() = Some(("orphan".into(), false));
+        *state.info.lock().unwrap() = Some(ScreenCaptureInfo {
+            session_id: "current-session".into(),
+            owner_id: "current-owner".into(),
+            ready: false,
+            is_en: false,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        });
+        assert_eq!(
+            claim_preparation(&state, "current-owner").unwrap(),
+            PreparationClaim::Create(Some("orphan".into()))
+        );
+        assert!(claim_preparation(&state, "orphan").is_err());
+        assert!(take_prepared(&state, "orphan").is_none());
+        assert_eq!(
+            claim_preparation(&state, "current-owner").unwrap(),
+            PreparationClaim::Reuse
+        );
     }
-    restore_main_window(&app);
-    *autofill_state.inner().busy.lock().unwrap() = false;
-    *capture_state.inner().info.lock().unwrap() = None;
-    let emit_result = app
-        .emit_to(
-            "main",
-            CAPTURE_RESULT_EVENT,
-            ScreenCaptureResult { outcome, value },
-        )
-        .map_err(|error| error.to_string());
-    if let Some(window) = capture_window {
-        let _ = window.destroy();
+
+    #[test]
+    fn closing_a_form_before_its_prepare_request_arrives_prevents_resurrection() {
+        let state = ScreenCaptureState::default();
+        retire_owner(&state, "closed-owner");
+        assert!(claim_preparation(&state, "closed-owner").is_err());
+        assert!(state.prepared.lock().unwrap().is_none());
+        assert_eq!(
+            claim_preparation(&state, "new-owner").unwrap(),
+            PreparationClaim::Create(None)
+        );
+        retire_owner(&state, "closed-owner");
+        assert!(take_prepared(&state, "closed-owner").is_none());
+        assert_eq!(
+            claim_preparation(&state, "new-owner").unwrap(),
+            PreparationClaim::Reuse
+        );
     }
-    emit_result
+
+    #[test]
+    fn bmp_preserves_top_down_32_bit_gdi_layout() {
+        let header = bmp_header(3, 2).unwrap();
+        assert_eq!(&header[..2], b"BM");
+        assert_eq!(u32::from_le_bytes(header[2..6].try_into().unwrap()), 78);
+        assert_eq!(u32::from_le_bytes(header[10..14].try_into().unwrap()), 54);
+        assert_eq!(i32::from_le_bytes(header[18..22].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(header[22..26].try_into().unwrap()), -2);
+        assert_eq!(u16::from_le_bytes(header[28..30].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(header[30..34].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(header[34..38].try_into().unwrap()), 24);
+        assert!(bmp_header(0, 100).is_err());
+        assert!(bmp_header(100, 0).is_err());
+        assert!(bmp_header(u32::MAX, 1).is_err());
+        assert!(bmp_header(65536, 65536).is_err());
+    }
+
+    #[test]
+    fn fade_reaches_transparent_monotonically_without_early_zero() {
+        assert_eq!(fade_alpha(0), 255);
+        assert_eq!(fade_alpha(10), 0);
+        assert_eq!(fade_alpha(u32::MAX), 0);
+        for step in 1..10 {
+            assert!(fade_alpha(step) <= fade_alpha(step - 1));
+            assert!(fade_alpha(step) > 0);
+        }
+    }
+
+    #[test]
+    fn stale_form_cleanup_cannot_release_another_forms_prepared_window() {
+        let state = ScreenCaptureState::default();
+        *state.prepared.lock().unwrap() = Some(("new-owner".into(), true));
+        assert!(take_prepared(&state, "old-owner").is_none());
+        assert_eq!(
+            take_prepared(&state, "new-owner"),
+            Some(("new-owner".into(), true))
+        );
+        assert!(take_prepared(&state, "new-owner").is_none());
+    }
+
+    #[test]
+    fn stale_finish_cannot_clear_a_new_capture_and_cleanup_is_repeatable() {
+        let state = ScreenCaptureState::default();
+        *state.info.lock().unwrap() = Some(ScreenCaptureInfo {
+            session_id: "new".into(),
+            owner_id: "owner".into(),
+            ready: false,
+            is_en: false,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        });
+        assert!(take_session(&state, "old").is_none());
+        assert!(take_session(&state, "new").is_some());
+        assert!(take_session(&state, "new").is_none());
+    }
 }

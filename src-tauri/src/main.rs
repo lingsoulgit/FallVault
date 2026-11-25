@@ -7,12 +7,14 @@ mod autofill;
 mod github_backup;
 mod screen_capture;
 mod vault_rekey;
+mod backup_snapshot;
+mod backup_transport;
 mod website_metadata;
 use autofill::{start_autofill, AutofillState, FillTarget};
 pub use github_backup::*;
 use screen_capture::{
     capture_screen_region, finish_screen_capture, get_screen_capture_info, open_screen_capture,
-    show_screen_capture, ScreenCaptureState,
+    show_screen_capture, prepare_screen_capture, screen_capture_loaded, release_screen_capture, ScreenCaptureState,
 };
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -323,6 +325,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             vault_rekey::commit_master_password_change,
             vault_rekey::commit_entry_recovery,
+            backup_snapshot::read_backup_snapshot,
+            backup_snapshot::commit_backup_restore,
             open_folder,
             get_exe_dir,
             create_dir_all,
@@ -350,6 +354,9 @@ fn main() {
             github_save_index,
             github_load_index,
             open_screen_capture,
+            prepare_screen_capture,
+            screen_capture_loaded,
+            release_screen_capture,
             get_screen_capture_info,
             capture_screen_region,
             show_screen_capture,

@@ -100,12 +100,15 @@ WHERE NOT EXISTS (SELECT 1 FROM folders)
 INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('default_folders_seeded', '1');
 
 -- 插入默认标签
-INSERT OR IGNORE INTO tags (id, name, color) VALUES 
-  (1, '常用', '#7DD3C0'),
-  (2, '重要', '#F59E0B'),
-  (3, '待更新', '#D4B070'),
-  (4, '游戏', '#C0C8D8'),
-  (5, '银行', '#7DB8D3');
+INSERT OR IGNORE INTO tags (id, name, color)
+SELECT id, name, color FROM (
+  SELECT 1 AS id, '常用' AS name, '#7DD3C0' AS color
+  UNION ALL SELECT 2, '重要', '#F59E0B'
+  UNION ALL SELECT 3, '待更新', '#D4B070'
+  UNION ALL SELECT 4, '游戏', '#C0C8D8'
+  UNION ALL SELECT 5, '银行', '#7DB8D3'
+) WHERE NOT EXISTS (SELECT 1 FROM app_metadata WHERE key = 'default_tags_seeded');
+INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('default_tags_seeded', '1');
 
 -- 兼容迁移：老库补充新增列（如 totp_secret）
 `;
@@ -478,6 +481,14 @@ export async function updateEntry(id: number, entry: Partial<Entry>, tagIds?: nu
 }
 
 export async function getTrashedEntries(): Promise<Entry[]> {
+  const expiredRows: { id: number }[] = await getDb().select(
+    `SELECT id FROM entries WHERE deleted_at IS NOT NULL AND deleted_at <= datetime('now', 'localtime', '-30 days')
+     AND NOT EXISTS (SELECT 1 FROM app_metadata WHERE key = 'trash_restore_grace_until' AND datetime(value) > datetime('now'))`
+  );
+  for (const row of expiredRows) {
+    await permanentlyDeleteEntry(Number(row.id));
+  }
+
   const rows: any[] = await getDb().select(`
     SELECT e.*, GROUP_CONCAT(t.name) as tag_names, GROUP_CONCAT(t.color) as tag_colors,
            (SELECT COUNT(*) FROM attachments a WHERE a.entry_id = e.id) as attach_count,

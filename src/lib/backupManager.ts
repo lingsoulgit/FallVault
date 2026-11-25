@@ -76,8 +76,8 @@ export async function createBackup(): Promise<string | null> {
     const mp = getMasterPassword();
     if (!mp) return null; // 已锁定，无法加密，跳过
     const dir = await ensureBackupDir();
-    const dest = await join(dir, `FallVault_自动备份_${ts(new Date())}.fvault`);
-    const { content, entryCount, attachmentCount } = await buildBackupContent(mp, true);
+    const dest = await join(dir, `FallVault_自动备份_${ts(new Date())}_${crypto.randomUUID().slice(0, 8)}.fvault`);
+    const { content } = await buildBackupContent(mp, true, dir);
     await invoke('write_text_file', { path: dest, contents: content });
     await pruneBackups();
     return dest;
@@ -97,7 +97,7 @@ export async function listBackups(): Promise<BackupInfo[]> {
     for (const name of files) {
       const full = await join(dir, name);
       const sizeBytes = await invoke<number>('file_size', { path: full }).catch(() => 0);
-      const m = name.match(/FallVault_自动备份_(\d{8})-(\d{6})\.fvault/);
+      const m = name.match(/FallVault_自动备份_(\d{8})-(\d{6})(?:_[a-f0-9]+)?\.fvault/);
       let time = name;
       if (m) {
         const y = m[1].slice(0, 4), mo = m[1].slice(4, 6), d = m[1].slice(6, 8);
@@ -133,7 +133,8 @@ async function pruneBackups(): Promise<void> {
 export async function restoreBackup(path: string, password: string): Promise<{ newEntries: number; skippedEntries: number } | null> {
   try {
     const text: string = await invoke('read_text_file', { path });
-    return await restoreVaultFromContent(password, text);
+    const { backupRoot } = await import('./snapshotBackup');
+    return await restoreVaultFromContent(password, text, backupRoot(path));
   } catch (e) {
     console.error('restoreBackup failed', e);
     return null;
@@ -307,6 +308,7 @@ async function runGithubAutoBackup(onTick?: (ok: boolean) => void): Promise<bool
         token,
         repo: cfg.repo,
         dataDir,
+        backupPath: made,
         maxBackups: cfg.maxBackups,
       });
 

@@ -202,6 +202,9 @@ export function TopBar() {
           <p className="mt-0.5 text-xs text-[var(--moon-faint)]">
             {isEn ? `${trashEntries.length} deleted account(s)` : `${trashEntries.length} 个已删除账号`}
           </p>
+          <p className="mt-1 text-xs text-[var(--moon-dim)]">
+            {isEn ? 'Recently deleted items are kept for up to 30 days' : '最近删除内容最多保留30天'}
+          </p>
         </div>
         <button
           type="button"

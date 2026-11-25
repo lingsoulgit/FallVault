@@ -12,6 +12,8 @@ export function useDatabase() {
     let mounted = true;
     async function init() {
       await initDatabase();
+      const { finishRestoredSettings } = await import('@/lib/snapshotBackup');
+      await finishRestoredSettings();
       if (mounted) {
         await refreshAll();
       }

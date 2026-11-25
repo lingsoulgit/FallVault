@@ -23,7 +23,8 @@ interface TotpQrToolsProps {
 type BusyMode = 'screen' | 'upload' | null;
 
 interface ScreenCaptureResult {
-  outcome: 'decoded' | 'empty' | 'cancelled' | 'error';
+  sessionId: string;
+  outcome: 'ready' | 'decoded' | 'empty' | 'cancelled' | 'error';
   value?: string | null;
 }
 
@@ -45,6 +46,23 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
   const shareCanvasRef = useRef<HTMLCanvasElement>(null);
   const captureUnlistenRef = useRef<null | (() => void)>(null);
   const captureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const captureSessionRef = useRef<string | null>(null);
+  const captureOwnerRef = useRef<string>(crypto.randomUUID());
+
+  useEffect(() => {
+    if (shareOnly) return;
+    const ownerId = crypto.randomUUID();
+    captureOwnerRef.current = ownerId;
+    void invoke('prepare_screen_capture', { ownerId }).catch((error) => console.warn('Capture preparation failed:', error));
+    return () => {
+      const currentOwnerId = captureOwnerRef.current;
+      captureOwnerRef.current = '';
+      void invoke('release_screen_capture', { ownerId }).catch(console.error);
+      if (currentOwnerId && currentOwnerId !== ownerId) {
+        void invoke('release_screen_capture', { ownerId: currentOwnerId }).catch(console.error);
+      }
+    };
+  }, [shareOnly]);
 
   const decodeSource = (source: CanvasImageSource, sourceWidth: number, sourceHeight: number): string | null => {
     if (!sourceWidth || !sourceHeight) return null;
@@ -109,6 +127,9 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
 
   useEffect(() => {
     return () => {
+      const sessionId = captureSessionRef.current;
+      captureSessionRef.current = null;
+      if (sessionId) void invoke('finish_screen_capture', { sessionId, outcome: 'cancelled', value: null }).catch(console.error);
       captureUnlistenRef.current?.();
       captureUnlistenRef.current = null;
       if (captureTimeoutRef.current) clearTimeout(captureTimeoutRef.current);
@@ -140,13 +161,46 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
   };
 
   const handleScreenCapture = async () => {
-    if (busy) return;
+    if (busy || captureSessionRef.current) return;
+    const sessionId = crypto.randomUUID();
+    captureSessionRef.current = sessionId;
     setBusy('screen');
+    const replaceFailedWindow = () => {
+      const oldOwnerId = captureOwnerRef.current;
+      const ownerId = crypto.randomUUID();
+      captureOwnerRef.current = ownerId;
+      // A fresh label prevents late cleanup or callbacks from touching the retry window.
+      void invoke('release_screen_capture', { ownerId: oldOwnerId })
+        .catch(console.error)
+        .then(() => {
+          if (captureOwnerRef.current === ownerId) {
+            return invoke('prepare_screen_capture', { ownerId });
+          }
+        }).catch(console.error);
+    };
+    const recoverCapture = () => {
+      if (captureSessionRef.current !== sessionId) return;
+      captureSessionRef.current = null;
+      captureUnlistenRef.current?.();
+      captureUnlistenRef.current = null;
+      captureTimeoutRef.current = null;
+      setBusy(null);
+      void invoke('finish_screen_capture', { sessionId, outcome: 'error', value: null }).catch(console.error);
+      replaceFailedWindow();
+      addToast(isEn ? 'Screen capture timed out. Please try again.' : '截图已超时结束，请重试', 'error');
+    };
     try {
       captureUnlistenRef.current?.();
-      captureUnlistenRef.current = await listen<ScreenCaptureResult>(
+      const unlisten = await listen<ScreenCaptureResult>(
         'fallvault:screen-capture-result',
         ({ payload }) => {
+          if (payload.sessionId !== sessionId || captureSessionRef.current !== sessionId) return;
+          if (payload.outcome === 'ready') {
+            if (captureTimeoutRef.current) clearTimeout(captureTimeoutRef.current);
+            captureTimeoutRef.current = setTimeout(recoverCapture, 185000);
+            return;
+          }
+          captureSessionRef.current = null;
           captureUnlistenRef.current?.();
           captureUnlistenRef.current = null;
           if (captureTimeoutRef.current) clearTimeout(captureTimeoutRef.current);
@@ -164,29 +218,33 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
               isEn ? 'No QR code found in the selected area' : '框选区域中未识别到二维码',
             );
           } else if (payload.outcome === 'error') {
-            addToast(isEn ? 'Region capture failed' : '区域截图失败，请重试', 'error');
+            replaceFailedWindow();
+            const reason = payload.value?.slice(0, 300) || (isEn ? 'Unknown error' : '未返回具体原因');
+            addToast(`${isEn ? 'Region capture failed' : '截图失败'}：${reason}`, 'error');
           }
         },
       );
+      if (captureSessionRef.current !== sessionId) {
+        unlisten();
+        return;
+      }
+      captureUnlistenRef.current = unlisten;
 
       // 使用独立的无边框置顶窗口承载框选层，主窗口不会再切换全屏尺寸。
-      await invoke('open_screen_capture', { isEn });
-      captureTimeoutRef.current = setTimeout(() => {
-        void invoke('finish_screen_capture', { outcome: 'error', value: null }).catch((error) => {
-          console.error('Timed out waiting for screen capture:', error);
-          captureUnlistenRef.current?.();
-          captureUnlistenRef.current = null;
-          setBusy(null);
-          addToast(isEn ? 'The capture window did not open. Please try again.' : '截图窗口未能打开，请重试', 'error');
-        });
-      }, 12000);
+      captureTimeoutRef.current = setTimeout(recoverCapture, 15000);
+      await invoke('open_screen_capture', { isEn, sessionId, ownerId: captureOwnerRef.current });
     } catch (error) {
+      if (captureSessionRef.current !== sessionId) return;
+      captureSessionRef.current = null;
+      void invoke('finish_screen_capture', { sessionId, outcome: 'error', value: null }).catch(console.error);
+      replaceFailedWindow();
       console.error('TOTP region capture failed:', error);
       captureUnlistenRef.current?.();
       captureUnlistenRef.current = null;
       if (captureTimeoutRef.current) clearTimeout(captureTimeoutRef.current);
       captureTimeoutRef.current = null;
-      addToast(isEn ? 'Region capture failed' : '区域截图失败，请重试', 'error');
+      const reason = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      addToast(`${isEn ? 'Region capture failed' : '截图失败'}：${reason}`, 'error');
       setBusy(null);
     }
   };
