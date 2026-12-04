@@ -1,13 +1,16 @@
+import { invoke } from '@tauri-apps/api/core';
+import { getWebsiteDomain } from './entryIcon';
 import Database from '@tauri-apps/plugin-sql';
-import { remove } from '@tauri-apps/plugin-fs';
-import { appDataDir } from '@tauri-apps/api/path';
 import type { Entry, Folder, Tag, PasswordHistory, Attachment } from '@/types';
 import { getMasterKey, encryptField, decryptField, isEncryptedField } from './crypto';
 import { ENCRYPTED_ENTRY_FIELDS, encryptedFieldLabel } from './entryEncryption';
 import { getDbPath } from './dbPath';
 import { markVaultChanged } from './vaultChange';
+import { prepareIconForSave, finishIconSave, collectUnusedIcons } from './iconStore';
 
 let db: Database | null = null;
+let databaseReady = false;
+let initializingDatabase: Promise<Database> | undefined;
 
 const INIT_SQL = `
 -- 分类表
@@ -43,9 +46,11 @@ CREATE TABLE IF NOT EXISTS entries (
   username TEXT NOT NULL DEFAULT '',
   password TEXT NOT NULL DEFAULT '',
   website TEXT DEFAULT '',
+  domain TEXT NOT NULL DEFAULT '',
   notes TEXT DEFAULT '',
   totp_secret TEXT DEFAULT '',
   icon TEXT DEFAULT 'Lock',
+  icon_file TEXT NOT NULL DEFAULT '',
   folder_id INTEGER DEFAULT NULL,
   is_favorite INTEGER DEFAULT 0,
   sort_order INTEGER DEFAULT 0,
@@ -113,8 +118,13 @@ INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('default_tags_seeded', '
 -- 兼容迁移：老库补充新增列（如 totp_secret）
 `;
 
-export async function initDatabase(): Promise<Database> {
-  if (db) return db;
+export function initDatabase(): Promise<Database> {
+  if (!initializingDatabase) initializingDatabase = initializeDatabase().catch((error) => { initializingDatabase = undefined; throw error; });
+  return initializingDatabase;
+}
+
+async function initializeDatabase(): Promise<Database> {
+  if (db && databaseReady) return db;
   db = await Database.load(await getDbPath());
   await db.execute('PRAGMA foreign_keys = ON');
   await db.execute(INIT_SQL);
@@ -162,11 +172,21 @@ export async function initDatabase(): Promise<Database> {
     "UPDATE tags SET color = ? WHERE name = ? AND color = ?",
     ['#F59E0B', '重要', '#9B8DB5']
   );
+  try {
+    const report = await invoke<{ migrated: number; schema_changed: boolean }>('migrate_entry_icons', { db: await getDbPath() });
+    if (report.schema_changed) {
+      // SQLx caches SELECT * column metadata; use a fresh pool after rebuilding entries.
+      db = await Database.load(await getDbPath());
+      await db.execute('PRAGMA foreign_keys = ON');
+    }
+    if (report.migrated) markVaultChanged();
+  } catch (error) { db = null; throw error; }
+  databaseReady = true;
   return db;
 }
 
 export function getDb(): Database {
-  if (!db) throw new Error('Database not initialized');
+  if (!db || !databaseReady) throw new Error('Database not initialized');
   return db;
 }
 
@@ -367,38 +387,49 @@ export async function createEntry(
   entry: Partial<Entry>,
   tagIds: number[] = [],
   sortPosition: 'start' | 'end' = 'start',
+  iconData?: string,
+  iconCandidates?: readonly string[],
 ): Promise<number> {
-  const key = getMasterKey();
-  const cfJson = entry.customFields && entry.customFields.length
-    ? await encryptField(key as any, JSON.stringify(entry.customFields))
-    : '';
-  const sortOrderExpression = sortPosition === 'start'
-    ? '(SELECT COALESCE(MIN(sort_order), 0) - 1 FROM entries)'
-    : '(SELECT COALESCE(MAX(sort_order), -1) + 1 FROM entries)';
-  const result = await getDb().execute(
-    `INSERT INTO entries (title, username, password, totp_secret, website, notes, icon, folder_id, is_favorite, custom_fields, sort_order)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${sortOrderExpression})`,
-    [
-      entry.title || '',
-      entry.username ? await encryptField(key as any, entry.username) : '',
-      entry.password ? await encryptField(key as any, entry.password) : '',
-      entry.totp_secret ? await encryptField(key as any, entry.totp_secret) : '',
-      entry.website || '',
-      entry.notes ? await encryptField(key as any, entry.notes) : '',
-      entry.icon || 'Lock',
-      entry.folder_id || null,
-      entry.is_favorite ? 1 : 0,
-      cfJson,
-    ]
-  );
-  const entryId = Number(result.lastInsertId);
+  const prepared = await prepareIconForSave(entry.icon, iconData, iconCandidates, { file: entry.icon_file });
+  let committed = false;
+  try {
+    const key = getMasterKey();
+    const cfJson = entry.customFields && entry.customFields.length
+      ? await encryptField(key as any, JSON.stringify(entry.customFields))
+      : '';
+    const sortOrderExpression = sortPosition === 'start'
+      ? '(SELECT COALESCE(MIN(sort_order), 0) - 1 FROM entries)'
+      : '(SELECT COALESCE(MAX(sort_order), -1) + 1 FROM entries)';
+    const result = await getDb().execute(
+      `INSERT INTO entries (title, username, password, totp_secret, website, domain, notes, icon, icon_file, folder_id, is_favorite, custom_fields, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${sortOrderExpression})`,
+      [
+        entry.title || '',
+        entry.username ? await encryptField(key as any, entry.username) : '',
+        entry.password ? await encryptField(key as any, entry.password) : '',
+        entry.totp_secret ? await encryptField(key as any, entry.totp_secret) : '',
+        entry.website || '',
+        getWebsiteDomain(entry.website || ''),
+        entry.notes ? await encryptField(key as any, entry.notes) : '',
+        prepared.icon,
+        prepared.icon_file,
+        entry.folder_id || null,
+        entry.is_favorite ? 1 : 0,
+        cfJson,
+      ]
+    );
+    const entryId = Number(result.lastInsertId);
+    committed = true;
 
-  for (const tagId of tagIds) {
-    await getDb().execute('INSERT INTO entry_tags (entry_id, tag_id) VALUES (?, ?)', [entryId, tagId]);
+    for (const tagId of tagIds) {
+      await getDb().execute('INSERT INTO entry_tags (entry_id, tag_id) VALUES (?, ?)', [entryId, tagId]);
+    }
+
+    markVaultChanged();
+    return entryId;
+  } finally {
+    await finishIconSave(prepared, committed);
   }
-
-  markVaultChanged();
-  return entryId;
 }
 
 export async function reorderEntries(visibleIds: number[]): Promise<void> {
@@ -419,65 +450,74 @@ export async function reorderEntries(visibleIds: number[]): Promise<void> {
   markVaultChanged();
 }
 
-export async function updateEntry(id: number, entry: Partial<Entry>, tagIds?: number[]): Promise<void> {
+export async function updateEntry(id: number, entry: Partial<Entry>, tagIds?: number[], iconData?: string, iconCandidates?: readonly string[]): Promise<void> {
   const key = getMasterKey();
   const current = await getEntryById(id);
   if (current?.decryptErrors?.length) {
     throw new Error(`账号存在无法解密的字段（${current.decryptErrors.map((field) => encryptedFieldLabel(field)).join('、')}），已阻止保存以保留原始数据。`);
   }
 
-  // Save password history if password changed
-  if (entry.password) {
-    const old = current;
-    if (old && old.password !== entry.password) {
-      await getDb().execute(
-        'INSERT INTO password_history (entry_id, old_password) VALUES (?, ?)',
-        [id, await encryptField(key as any, old.password)]
-      );
+  const prepared = await prepareIconForSave(entry.icon, iconData, iconCandidates, { file: entry.icon_file });
+  let committed = false;
+  try {
+    // Save password history if password changed
+    if (entry.password) {
+      const old = current;
+      if (old && old.password !== entry.password) {
+        await getDb().execute(
+          'INSERT INTO password_history (entry_id, old_password) VALUES (?, ?)',
+          [id, await encryptField(key as any, old.password)]
+        );
+      }
     }
-  }
 
-  // 自定义字段：加密 JSON（若提供了则更新，未提供保持原值）
-  let cfJson: string | undefined;
-  if (entry.customFields !== undefined) {
-    cfJson = entry.customFields.length
-      ? await encryptField(key as any, JSON.stringify(entry.customFields))
-      : '';
-  }
-
-  const updateCols = [
-    'title = ?', 'username = ?', 'password = ?', 'totp_secret = ?', 'website = ?', 'notes = ?',
-    'icon = ?', 'folder_id = ?', 'is_favorite = ?', 'updated_at = datetime(\'now\', \'localtime\')',
-  ];
-  const updateParams: any[] = [
-    entry.title,
-    entry.username ? await encryptField(key as any, entry.username) : '',
-    entry.password ? await encryptField(key as any, entry.password) : '',
-    entry.totp_secret ? await encryptField(key as any, entry.totp_secret) : '',
-    entry.website,
-    entry.notes ? await encryptField(key as any, entry.notes) : '',
-    entry.icon,
-    entry.folder_id,
-    entry.is_favorite ? 1 : 0,
-  ];
-  if (cfJson !== undefined) {
-    updateCols.push('custom_fields = ?');
-    updateParams.push(cfJson);
-  }
-  updateParams.push(id);
-
-  await getDb().execute(
-    `UPDATE entries SET ${updateCols.join(', ')} WHERE id = ?`,
-    updateParams
-  );
-
-  if (tagIds !== undefined) {
-    await getDb().execute('DELETE FROM entry_tags WHERE entry_id = ?', [id]);
-    for (const tagId of tagIds) {
-      await getDb().execute('INSERT INTO entry_tags (entry_id, tag_id) VALUES (?, ?)', [id, tagId]);
+    // 自定义字段：加密 JSON（若提供了则更新，未提供保持原值）
+    let cfJson: string | undefined;
+    if (entry.customFields !== undefined) {
+      cfJson = entry.customFields.length
+        ? await encryptField(key as any, JSON.stringify(entry.customFields))
+        : '';
     }
+
+    const updateCols = [
+      'title = ?', 'username = ?', 'password = ?', 'totp_secret = ?', 'website = ?', 'domain = ?', 'notes = ?',
+      'icon = ?', 'icon_file = ?', 'folder_id = ?', 'is_favorite = ?', 'updated_at = datetime(\'now\', \'localtime\')',
+    ];
+    const updateParams: any[] = [
+      entry.title,
+      entry.username ? await encryptField(key as any, entry.username) : '',
+      entry.password ? await encryptField(key as any, entry.password) : '',
+      entry.totp_secret ? await encryptField(key as any, entry.totp_secret) : '',
+      entry.website,
+      getWebsiteDomain(entry.website || ''),
+      entry.notes ? await encryptField(key as any, entry.notes) : '',
+      prepared.icon,
+      prepared.icon_file,
+      entry.folder_id,
+      entry.is_favorite ? 1 : 0,
+    ];
+    if (cfJson !== undefined) {
+      updateCols.push('custom_fields = ?');
+      updateParams.push(cfJson);
+    }
+    updateParams.push(id);
+
+    await getDb().execute(
+      `UPDATE entries SET ${updateCols.join(', ')} WHERE id = ?`,
+      updateParams
+    );
+    committed = true;
+
+    if (tagIds !== undefined) {
+      await getDb().execute('DELETE FROM entry_tags WHERE entry_id = ?', [id]);
+      for (const tagId of tagIds) {
+        await getDb().execute('INSERT INTO entry_tags (entry_id, tag_id) VALUES (?, ?)', [id, tagId]);
+      }
+    }
+    markVaultChanged();
+  } finally {
+    await finishIconSave(prepared, committed);
   }
-  markVaultChanged();
 }
 
 export async function getTrashedEntries(): Promise<Entry[]> {
@@ -522,20 +562,10 @@ export async function restoreEntry(id: number): Promise<void> {
 export async function permanentlyDeleteEntry(id: number): Promise<void> {
   const entry = await getEntryById(id);
   if (!entry?.deleted_at) return;
-  if (entry?.icon) {
-    try {
-      const appData = await appDataDir();
-      const normalizedIcon = entry.icon.replace(/\\/g, '/');
-      const normalizedAppData = appData.replace(/\\/g, '/');
-      if (normalizedIcon.includes('/icons/') && normalizedIcon.startsWith(normalizedAppData)) {
-        await remove(entry.icon);
-      }
-    } catch {
-      // 忽略文件删除错误
-    }
-  }
   await getDb().execute('DELETE FROM entries WHERE id = ? AND deleted_at IS NOT NULL', [id]);
+  await getDb().execute('DELETE FROM app_metadata WHERE key = ?', [`icon_recovery:${id}`]);
   markVaultChanged();
+  await collectUnusedIcons().catch((error) => console.warn('Icon collection deferred:', error));
 }
 
 export async function emptyTrash(): Promise<void> {

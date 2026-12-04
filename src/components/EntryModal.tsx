@@ -9,19 +9,22 @@ import { getShareableOtpAuthUri, parseGoogleMigration, parseOtpAuth } from '@/li
 import { encryptAttachment, decryptAttachment } from '@/lib/crypto';
 import { Paperclip, Download, Trash2 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import { readFile } from '@tauri-apps/plugin-fs';
 import type { Entry } from '@/types';
 import { getPasswordStrength, generatePassword } from '@/lib/passwordUtils';
 import { SpecularButton } from '@/components/SpecularButton';
 import { TotpQrTools } from '@/components/TotpQrTools';
-import { getIconsDir, getAttachmentsDir, isLocalMediaPath } from '@/lib/mediaPaths';
-import { copyFile, writeFileBytes, removePath, readFileBytes } from '@/lib/rustFs';
+import { getAttachmentsDir } from '@/lib/mediaPaths';
+import { writeFileBytes, readFileBytes } from '@/lib/rustFs';
 import { BUILTIN_TEMPLATES } from '@/lib/templates';
 import { encryptedFieldLabel } from '@/lib/entryEncryption';
 import { startWindowDragFromBackdrop } from '@/lib/windowDrag';
 import { FAVORITES_VIEW_ID, TRASH_VIEW_ID } from '@/lib/constants';
 import { SortableRow } from '@/components/SortableRow';
+import { WebsiteIconPicker } from '@/components/WebsiteIconPicker';
+import { recoverEntryIcon } from '@/lib/iconStore';
+import { DOMAIN_INITIAL_ICON, getEntryIconUrl, getWebsiteDomain, getIconRevision } from '@/lib/entryIcon';
 
 export function EntryModal() {
   const {
@@ -31,7 +34,6 @@ export function EntryModal() {
   const { addToast } = useToastStore();
   const isEn = useAppStore((s) => s.settings?.language === 'en');
   const isEditing = !!editingEntry;
-  const isPrefilledNewEntry = !isEditing && !!newEntryPrefill;
 
   const [form, setForm] = useState<Partial<Entry>>({
     title: '', username: '', password: '', website: '', notes: '', icon: '', folder_id: null, is_favorite: false,
@@ -43,6 +45,9 @@ export function EntryModal() {
   const [attachBusy, setAttachBusy] = useState(false);
   const [strength, setStrength] = useState<any>(null);
   const [customIcon, setCustomIcon] = useState<string | null>(null);
+  const iconDomain = useRef('');
+  const loadedIconCandidates = useRef<{ website: string; images: string[] }>({ website: '', images: [] });
+  const [iconPreview, setIconPreview] = useState<{ icon: string; url: string } | null>(null);
   const [customFields, setCustomFields] = useState<{ key: string; value: string; hidden?: boolean }[]>([]);
   const customFieldIds = useRef(new WeakMap<object, string>());
   const nextCustomFieldId = useRef(0);
@@ -65,9 +70,12 @@ export function EntryModal() {
   const [totpInfo, setTotpInfo] = useState<{ name?: string; fromMigration: boolean } | null>(null);
 
   useEffect(() => {
+    setIconPreview(null);
+    loadedIconCandidates.current = { website: '', images: [] };
+    iconDomain.current = getWebsiteDomain(editingEntry?.website || newEntryPrefill?.entry.website || '');
     if (editingEntry) {
       setForm({ ...editingEntry });
-      setCustomIcon(editingEntry.icon || null);
+      setCustomIcon(editingEntry.icon || editingEntry.icon_file || null);
       setCustomFields(editingEntry.customFields && editingEntry.customFields.length ? editingEntry.customFields.map((f) => ({ ...f })) : []);
       loadHistory(editingEntry.id);
       getEntryTags(editingEntry.id).then(setSelectedTags);
@@ -79,12 +87,12 @@ export function EntryModal() {
         && selectedFolderId !== TRASH_VIEW_ID;
       const prefill = newEntryPrefill?.entry;
       setForm({
-        title: '', username: '', password: '', website: '', notes: '', icon: '',
+        title: '', username: '', password: '', website: '', notes: '', icon: '', icon_file: '',
         folder_id: newEntryPrefill ? (prefill?.folder_id ?? null) : (isRegularFolder ? selectedFolderId : null),
         is_favorite: newEntryPrefill ? !!prefill?.is_favorite : selectedFolderId === FAVORITES_VIEW_ID,
         ...prefill,
       });
-      setCustomIcon(prefill?.icon || null);
+      setCustomIcon(prefill?.icon || prefill?.icon_file || null);
       setCustomFields(prefill?.customFields?.map((field) => ({ ...field })) || []);
       setSelectedTags(newEntryPrefill?.tagIds ?? (selectedTagId !== null ? [selectedTagId] : []));
       setPasswordHistory([]);
@@ -157,126 +165,48 @@ export function EntryModal() {
     if (!file || typeof file !== 'string') return;
 
     try {
-      const data = await readFile(file);
-      const iconsDir = await getIconsDir();
-
-      const ext = file.split('.').pop() || 'png';
-      const destName = `icon_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
-      const destPath = `${iconsDir}` + '\\' + destName;
-
-      await writeFileBytes(destPath, data);
-
-      // 删除旧的本地图标文件（如果存在）
-      if (customIcon && isLocalMediaPath(customIcon) && customIcon !== newEntryPrefill?.entry.icon) {
-        try { await removePath(customIcon); } catch {}
-      }
-
-      setCustomIcon(destPath);
-      setForm((prev) => ({ ...prev, icon: destPath }));
+      const data = await invoke<string>('read_icon_preview', { path: file });
+      iconDomain.current = getWebsiteDomain(form.website || '');
+      setCustomIcon(data);
+      setIconPreview({ icon: data, url: data });
+      setForm((prev) => ({ ...prev, icon: data, icon_file: '' }));
     } catch (e) {
       console.error('Icon copy failed:', e);
       addToast('图标保存失败', 'error');
     }
   };
 
-  const fetchFavicon = async (silent = false) => {
-    if (faviconBusy) return;
-    if (!form.website?.trim()) return;
-    setFaviconBusy(true);
-    try {
-      const requestedWebsite = form.website.trim();
-      let url = requestedWebsite;
-      if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-      const domain = new URL(url).hostname;
-      const cleanDomain = domain.replace(/^www\./, '');
-
-      // 新增账号且标题仍为空时，与图标请求同时获取网页标题。
-      // 回填前再次核对标题和 URL，避免慢请求覆盖用户随后输入的内容。
-      if (!isEditing && !form.title?.trim()) {
-        void invoke<string | null>('fetch_website_title', { url })
-          .then((title) => {
-            if (!title) return;
-            setForm((prev) => {
-              if (prev.title?.trim() || prev.website?.trim() !== requestedWebsite) return prev;
-              return { ...prev, title };
-            });
-          })
-          .catch((error) => console.warn('Website title fetch failed:', error));
-      }
-
-      // 多来源并行测试（img 预加载，不受 CORS 限制，3秒超时）
-      const sources = [
-        `https://www.google.com/s2/favicons?domain=${cleanDomain}&sz=128`,
-        `https://icons.duckduckgo.com/ip3/${cleanDomain}.ico`,
-        `https://${domain}/favicon.ico`,
-        `https://${cleanDomain}/favicon.ico`,
-        `https://${domain}/apple-touch-icon.png`,
-      ];
-
-      // 并行测试所有源，取第一个成功的
-      const results = await Promise.all(sources.map(async (url) => ({
-        url,
-        ok: await testImage(url),
-      })));
-      const hit = results.find((r) => r.ok);
-
-      if (hit) {
-        // 删除旧本地图标文件（如果存在）
-        if (customIcon && isLocalMediaPath(customIcon) && customIcon !== newEntryPrefill?.entry.icon) {
-          try { await removePath(customIcon); } catch {}
-        }
-        setCustomIcon(hit.url);
-        setForm((prev) => ({ ...prev, icon: hit.url }));
-        if (!silent) addToast('网站图标已获取', 'success');
-        return;
-      }
-      if (!silent) addToast('无法获取网站图标，请手动上传', 'warning');
-    } catch (e) {
-      console.error('Favicon fetch failed:', e);
-      if (!silent) addToast('无法获取网站图标，请手动上传', 'warning');
-    } finally {
-      setFaviconBusy(false);
-      // 10 秒冷却，避免频繁请求
-      setFaviconCooldown(10);
-      const interval = setInterval(() => {
-        setFaviconCooldown((prev) => {
-          if (prev <= 1) { clearInterval(interval); return 0; }
-          return prev - 1;
-        });
-      }, 1000);
-    }
+  const handleWebsiteTitle = (requestedWebsite: string, title: string) => {
+    if (isEditing) return;
+    setForm((prev) => {
+      if (prev.title?.trim() || prev.website?.trim() !== requestedWebsite) return prev;
+      return { ...prev, title };
+    });
   };
 
-  // img 预加载测试图片是否可访问（3秒超时）
-  function testImage(src: string): Promise<boolean> {
-    return new Promise((resolve) => {
-      const img = new Image();
-      let done = false;
-      const finish = (ok: boolean) => {
-        if (!done) { done = true; resolve(ok); }
-      };
-      img.onload = () => finish(true);
-      img.onerror = () => finish(false);
-      img.src = src;
-      // 3 秒超时兜底，避免被墙的源永久挂起
-      setTimeout(() => finish(false), 3000);
-    });
-  }
+  const handleSelectWebsiteIcon = (url: string, previewUrl?: string) => {
+    iconDomain.current = getWebsiteDomain(form.website || '');
+    setCustomIcon(url);
+    setIconPreview(previewUrl && url !== DOMAIN_INITIAL_ICON ? { icon: url, url: previewUrl } : null);
+    setForm((prev) => ({ ...prev, icon: url, icon_file: '' }));
+  };
 
-  // 仅新增账号：输入网址后自动获取 favicon 和网页标题（防抖 600ms）
-  useEffect(() => {
-    if (isEditing || isPrefilledNewEntry || !form.website?.trim()) return;
-    const timer = setTimeout(() => fetchFavicon(true), 600);
-    return () => clearTimeout(timer);
-  }, [form.website, isEditing, isPrefilledNewEntry]);
+  const handleWebsiteChange = (website: string) => {
+    loadedIconCandidates.current = { website: website.trim(), images: [] };
+    const domain = getWebsiteDomain(website);
+    const resetIcon = !!domain && !!iconDomain.current && domain !== iconDomain.current && customIcon !== DOMAIN_INITIAL_ICON;
+    if (resetIcon) {
+      setCustomIcon(null);
+      setIconPreview(null);
+      iconDomain.current = '';
+    }
+    setForm((prev) => ({ ...prev, website, ...(resetIcon ? { icon: '', icon_file: '' } : {}) }));
+  };
 
-  // 转换图标路径：http URL 直接显示，本地文件用 convertFileSrc
   const [iconLoadError, setIconLoadError] = useState(false);
-  // 获取图标按钮冷却状态
-  const [faviconBusy, setFaviconBusy] = useState(false);
-  const [faviconCooldown, setFaviconCooldown] = useState(0);
-  const displayIconUrl = customIcon && !iconLoadError
-    ? (customIcon.startsWith('http') ? customIcon : convertFileSrc(customIcon))
+  useEffect(() => setIconLoadError(false), [customIcon, form.website, getIconRevision(form.icon_file)]);
+  const displayIconUrl = !iconLoadError
+    ? (iconPreview?.icon === customIcon ? iconPreview.url : getEntryIconUrl(customIcon, form.website || '', form.icon_file, form.icon_revision))
     : null;
 
   // ---- 附件：上传（加密存储）/ 下载（解密）/ 删除 ----
@@ -355,23 +285,18 @@ export function EntryModal() {
       return;
     }
 
-    let duplicatedIconPath: string | null = null;
     let createdEntryId: number | null = null;
+    const iconForSave = customIcon !== DOMAIN_INITIAL_ICON && iconDomain.current && getWebsiteDomain(form.website || '') !== iconDomain.current ? '' : customIcon || '';
+    const iconData = iconPreview?.icon === iconForSave ? iconPreview.url : undefined;
+    // Freeze only completed previews at click time; later downloads cannot affect this save.
+    const iconCandidates = loadedIconCandidates.current.website === form.website?.trim()
+      ? [...loadedIconCandidates.current.images] : [];
     try {
       if (isEditing && editingEntry) {
-        await updateEntry(editingEntry.id, { ...form, icon: customIcon || '', customFields: customFields.filter(f => f.key.trim()) }, selectedTags);
+        await updateEntry(editingEntry.id, { ...form, icon: iconForSave, icon_file: iconForSave ? form.icon_file : '', customFields: customFields.filter(f => f.key.trim()) }, selectedTags, iconData, iconCandidates);
         addToast('账号已更新', 'success');
       } else {
-        let iconForSave = customIcon || '';
-        if (isPrefilledNewEntry && iconForSave && iconForSave === newEntryPrefill?.entry.icon && isLocalMediaPath(iconForSave)) {
-          const iconsDir = await getIconsDir();
-          const extMatch = iconForSave.match(/\.([a-zA-Z0-9]+)$/);
-          const ext = extMatch?.[1] || 'png';
-          duplicatedIconPath = `${iconsDir}\\icon_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
-          await copyFile(iconForSave, duplicatedIconPath);
-          iconForSave = duplicatedIconPath;
-        }
-        createdEntryId = await createEntry({ ...form, icon: iconForSave, customFields: customFields.filter(f => f.key.trim()) }, selectedTags);
+        createdEntryId = await createEntry({ ...form, icon: iconForSave, icon_file: iconForSave ? form.icon_file : '', customFields: customFields.filter(f => f.key.trim()) }, selectedTags, 'start', iconData, iconCandidates);
         addToast('账号添加成功', 'success');
         // 把暂存的附件正式写入数据库
         const pending = attachments.filter((a) => a._pending);
@@ -388,9 +313,6 @@ export function EntryModal() {
       setEditingEntry(null);
       setNewEntryPrefill(null);
     } catch (e) {
-      if (duplicatedIconPath && createdEntryId === null) {
-        try { await removePath(duplicatedIconPath); } catch {}
-      }
       addToast(e instanceof Error ? e.message : '保存失败，请重试', 'error');
     }
   };
@@ -439,7 +361,14 @@ export function EntryModal() {
             <div className="w-10 h-10 rounded-xl overflow-hidden ring-1 ring-[rgba(210,210,220,0.2)]">
               {displayIconUrl ? (
                 <img src={displayIconUrl} alt="" className="w-full h-full object-cover"
-                  onError={() => setIconLoadError(true)} />
+                  onError={() => {
+                        setIconLoadError(true);
+                        if (editingEntry && form.icon === editingEntry.icon) void recoverEntryIcon(editingEntry.id).then((entry) => {
+                          if (!entry) return;
+                          setForm((prev) => prev.icon === entry.icon ? { ...prev,icon_file:entry.icon_file,icon_revision:entry.icon_revision } : prev);
+                          setIconLoadError(false);
+                        }).catch(console.warn);
+                      }} />
               ) : (
                 <div className="w-full h-full bg-[var(--mint-dim)] flex items-center justify-center">
                   <Globe size={18} style={{ color: 'var(--mint)' }} />
@@ -462,7 +391,14 @@ export function EntryModal() {
               title="上传自定义图标">
               {displayIconUrl ? (
                 <img src={displayIconUrl} alt="" className="w-full h-full object-cover"
-                  onError={() => setIconLoadError(true)} />
+                  onError={() => {
+                        setIconLoadError(true);
+                        if (editingEntry && form.icon === editingEntry.icon) void recoverEntryIcon(editingEntry.id).then((entry) => {
+                          if (!entry) return;
+                          setForm((prev) => prev.icon === entry.icon ? { ...prev,icon_file:entry.icon_file,icon_revision:entry.icon_revision } : prev);
+                          setIconLoadError(false);
+                        }).catch(console.warn);
+                      }} />
               ) : (
                 <ImagePlus size={18} style={{ color: 'var(--moon-faint)' }} />
               )}
@@ -552,20 +488,16 @@ export function EntryModal() {
           </div>
 
           {/* 网站 */}
-          <div>
-            <label className="text-xs text-[var(--moon-faint)] mb-1 block">网站地址（自动获取图标）</label>
-            <div className="relative flex gap-2">
-              <div className="relative flex-1">
-                <Globe size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--moon-faint)]" />
-                <input value={form.website} onChange={e => setForm({ ...form, website: e.target.value })}
-                  placeholder="example.com 或 https://..." className="rune-input w-full pl-9 pr-3 py-2.5 text-sm" />
-              </div>
-              <button onClick={() => fetchFavicon(false)} disabled={faviconBusy || faviconCooldown > 0 || !form.website?.trim()}
-                className="rune-btn px-3 py-2 text-xs whitespace-nowrap disabled:opacity-40" title={faviconCooldown > 0 ? `请等待 ${faviconCooldown} 秒` : '获取网站图标'}>
-                {faviconBusy ? '获取中...' : faviconCooldown > 0 ? `${faviconCooldown}s` : '获取图标'}
-              </button>
-            </div>
-          </div>
+          <WebsiteIconPicker
+            key={editingEntry?.id ?? 'new'}
+            website={form.website || ''}
+            selectedIcon={customIcon}
+            isEn={isEn}
+            onWebsiteChange={handleWebsiteChange}
+            onSelect={handleSelectWebsiteIcon}
+            onTitle={handleWebsiteTitle}
+            onCandidatesChange={(website, images) => { loadedIconCandidates.current = { website, images }; }}
+          />
 
           {/* 分类 */}
           <div>

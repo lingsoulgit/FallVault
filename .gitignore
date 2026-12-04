@@ -23,6 +23,7 @@ src-tauri/gen/schemas/
 *.db
 *.db-journal
 test_record.mp4
+test/
 
 # Icon source (design files)
 assets/*.ico

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes, webcrypto } from 'node:crypto';
+import { randomBytes, webcrypto, createHash } from 'node:crypto';
 import { build } from 'esbuild';
 
 globalThis.crypto ??= webcrypto;
@@ -34,8 +34,16 @@ const test = globalThis.__backupTest = {
     if (command === 'write_text_file') return fs.writeFile(args.path, args.contents);
     if (command === 'copy_file') return fs.copyFile(args.src, args.dst);
     if (command === 'remove_file') return fs.rm(args.path);
+    if (command === 'release_icon_lease') return;
     throw new Error(`Unexpected IPC ${command}`);
   },
+};
+test.storeIcon = async (bytes) => {
+  const icon = `icon_${createHash('sha256').update(bytes).digest('hex')}.png`;
+  const directory = `${test.settings.dataDir}/media/icons`;
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(`${directory}/${icon}`, bytes);
+  return { icon: '', icon_file: icon, lease: 1 };
 };
 globalThis.localStorage = {
   data: new Map(), setItem(k, v) { this.data.set(k, v); },
@@ -43,7 +51,9 @@ globalThis.localStorage = {
 };
 
 const mocks = {
-  core: 'export const invoke=(...args)=>globalThis.__backupTest.invoke(...args);',
+  core: 'export const invoke=(...args)=>globalThis.__backupTest.invoke(...args); export const convertFileSrc=p=>p;',
+  icons: `export const prepareIconBytes=bytes=>globalThis.__backupTest.storeIcon(bytes);
+    export const collectUnusedIcons=async()=>{}; export const initializeIconStore=async()=>{};`,
   store: `export const useAppStore={getState:()=>({settings:globalThis.__backupTest.settings,
     updateSettings:s=>{globalThis.__backupTest.settings={...globalThis.__backupTest.settings,...s};}})};`,
   manager: `export const getDataDir=async()=>globalThis.__backupTest.settings.dataDir;
@@ -79,6 +89,7 @@ try {
         if (args.path.endsWith('/backupManager')) name = 'manager';
         if (args.path.endsWith('/dbPath')) name = 'dbpath';
         if (args.path.endsWith('/vaultChange')) name = 'changes';
+        if (args.path.endsWith('/iconStore')) name = 'icons';
         if (name) return { path: name, namespace: 'mock' };
       });
       plugin.onLoad({ filter: /.*/, namespace: 'mock' }, args => ({ contents: mocks[args.path], loader: 'js' }));
@@ -94,7 +105,8 @@ try {
   await fs.writeFile(attachment, (await api.encryptAttachment(plain)).encrypted);
   const duplicate = `${test.settings.dataDir}/duplicate.fa`;
   await fs.writeFile(duplicate, (await api.encryptAttachment(plain)).encrypted); // different source IV
-  await fs.writeFile(test.settings.background.source, Buffer.from('wallpaper-content'));
+  const wallpaper = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), Buffer.from('wallpaper-content')]);
+  await fs.writeFile(test.settings.background.source, wallpaper);
   test.tables.folders = [
     { id: 7, name: 'child', icon: 'Folder', parent_id: 20, sort_order: 1, created_at: 'f1' },
     { id: 20, name: 'parent', icon: 'Inbox', parent_id: null, sort_order: 0, created_at: 'f2' },
@@ -104,7 +116,7 @@ try {
   test.tables.entries = [{ id: 42, title: 'trashed-account', username: await api.encryptField(key, 'my-user'),
     password: await api.encryptField(key, 'my-password'), notes: await api.encryptField(key, 'my-notes'),
     totp_secret: await api.encryptField(key, 'JBSWY3DPEHPK3PXP'), custom_fields: await api.encryptField(key, '[{"key":"test","value":"custom"}]'),
-    website: 'https://example.com', icon: test.settings.background.source, folder_id: 7, is_favorite: 1,
+    website: 'https://example.com', domain:'example.com',icon:'https://icons.example/original.png',icon_file:test.settings.background.source, folder_id: 7, is_favorite: 1,
     sort_order: 2, deleted_at: '2026-11-25', created_at: 'e1', updated_at: 'e2' }];
   test.tables.entry_tags = [{ entry_id: 42, tag_id: 19 }];
   test.tables.attachments = [attachment, duplicate].map((file_path, i) => ({ id: i + 1, entry_id: 42,
@@ -150,13 +162,17 @@ try {
   assert.deepEqual(test.tables.entry_tags, manifest.tables.entry_tags);
   assert.equal(test.tables.entries[0].deleted_at, '2026-11-25');
   assert.equal(test.tables.entries[0].sort_order, 2);
+  assert.equal(test.tables.entries[0].icon,'https://icons.example/original.png');
+  assert.equal(test.tables.entries[0].domain,'example.com');
   assert.equal(await api.decryptField(api.getMasterKey(), test.tables.entries[0].password), 'my-password');
   assert.equal(await api.decryptField(api.getMasterKey(), test.tables.password_history[0].old_password), 'old-password');
   for (const att of test.tables.attachments) {
     assert.deepEqual(Buffer.from(await api.decryptAttachment(await fs.readFile(att.file_path))), plain);
     assert.equal(att.file_size, plain.length); assert.equal(att.created_at, 'attachment-time');
   }
-  assert.equal(await fs.readFile(test.settings.background.source, 'utf8'), 'wallpaper-content');
+  assert.deepEqual(await fs.readFile(test.settings.background.source), wallpaper);
+  assert.match(test.tables.entries[0].icon_file, /^icon_[a-f0-9]{64}\.png$/);
+  assert.deepEqual(await fs.readFile(`${test.settings.dataDir}/media/icons/${test.tables.entries[0].icon_file}`), wallpaper, 'restored icon bytes must be locally available');
   assert.equal(test.settings.theme, 'sakura');
   assert.equal(test.settings.dataDir, `${temporary}/target`);
   assert.equal(test.settings.githubAutoBackup.tokenLabel, 'local-token');
@@ -165,6 +181,27 @@ try {
 
   const third = await api.buildSnapshot('third-password', `${test.settings.dataDir}/backups`);
   assert.deepEqual(JSON.parse(third.content).objects, manifest.objects, 'restored objects are reused on the new computer');
+  const thirdManifest = await api.openSnapshot(third.content, 'third-password');
+  const savedIcon = test.tables.entries[0].icon_file;
+  assert.ok(thirdManifest.files.some(file => file.source === savedIcon), 'relative hash references must be included in snapshots');
+  const thirdRoot = `${test.settings.dataDir}/backups`;
+  test.settings = { ...test.settings, dataDir: `${temporary}/third-device` };
+  await api.restoreSnapshot('third-password', third.content, thirdRoot);
+  assert.equal(test.tables.entries[0].icon_file, savedIcon, 'content hashes remain stable across computers');
+  assert.deepEqual(await fs.readFile(`${test.settings.dataDir}/media/icons/${savedIcon}`), wallpaper);
+  const legacy = copy(thirdManifest);
+  legacy.version='2';
+  for (const entry of legacy.tables.entries) {entry.icon=entry.icon_file;delete entry.icon_file;delete entry.domain;}
+  const legacyContent=await api.sealSnapshot(legacy,'legacy-password',legacy.objects);
+  await api.restoreSnapshot('legacy-password',legacyContent,thirdRoot);
+  assert.equal(test.tables.entries[0].icon_file,savedIcon,'old snapshots move their original local icon into icon_file');
+  assert.equal(test.tables.entries[0].domain,'example.com');
+  assert.equal(test.tables.entries[0].deleted_at,'2026-11-25');
+  const intactIconPath = `${test.settings.dataDir}/media/icons/${test.tables.entries[0].icon_file}`;
+  const intactIconBytes = await fs.readFile(intactIconPath);
+  await fs.writeFile(intactIconPath, Buffer.from('corrupt icon'));
+  await assert.rejects(api.buildSnapshot('icon-corrupt', `${test.settings.dataDir}/backups`), /图标内容校验失败/);
+  await fs.writeFile(intactIconPath, intactIconBytes);
   // Missing source attachments must fail instead of silently omitting them.
   await fs.rm(test.tables.attachments[0].file_path);
   await assert.rejects(api.buildSnapshot('pw', objectsRoot), /未跳过该文件/);

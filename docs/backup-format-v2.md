@@ -10,6 +10,11 @@ objects/ab/<cipher-hash>.fobj immutable encrypted binary chunks
 Always transfer the `.fvault` file **and its sibling `objects` directory**. The
 encrypted `.object-index` is a local deduplication cache, not required to restore.
 
+The encrypted container remains `fvault: 2`. New snapshots use payload version
+`3` for the split entry icon fields: `domain`, original source `icon`, and local
+`icon_file`. This version reads payloads 2 and 3; old apps reject payload 3 before
+restoring rather than silently losing local icon references.
+
 ## Contents and encryption
 
 - Snapshot: all accounts (including trash), sensitive fields, custom fields,
@@ -33,8 +38,10 @@ encrypted `.object-index` is a local deduplication cache, not required to restor
 
 New snapshots replace the current vault after the UI confirmation. All objects
 are authenticated and checked for size and plaintext/ciphertext hashes. Files
-are staged under fresh names. Attachments are re-encrypted with the **target**
-vault's key; original source paths are remapped for icons and wallpaper as well.
+are staged before committing. Attachments are re-encrypted with the **target**
+vault's key; wallpaper paths are remapped. Icon files use content-addressed 128px
+PNG names, with save leases protecting shared files until references commit.
+Their SHA-256 must match the filename during both backup and restore.
 
 The native SQLite transaction compares the original target snapshot, defers
 foreign-key checks for nested folders, and replaces the account tables together.
@@ -48,8 +55,13 @@ period so an old snapshot is not immediately purged on first refresh.
 
 The target machine keeps its data directory, master-password/key material and
 Windows credentials. GitHub automatic upload is disabled after restore pending
-local configuration/re-enabling. External icon URLs and bundled resources remain
-references; their availability depends on the network and installed app version.
+local configuration/re-enabling. Original icon URLs are retained in each entry,
+while `icon_file` is backed up with its bytes, including references from trash.
+Normal display reads local files. Missing or corrupt network icons are repaired
+in the background with bounded requests and persisted failure cooldowns. Older
+payloads that stored a local path in `icon` are upgraded to `icon_file`; a source
+URL absent from an old backup cannot be reconstructed. Retry state is not portable.
+Bundled resources still depend on the installed app version.
 
 Legacy v1 backups still merge accounts. Their attachments contain source-vault
 ciphertext without source key metadata. If the current vault cannot decrypt them,

@@ -96,7 +96,7 @@ async function enrichEntry(e: Entry, folderMap: Map<number, string>): Promise<Ex
     customFields,
     passwordHistory,
     attachments,
-    icon: e.icon || '',
+    icon: e.icon || e.icon_file || '',
     isFavorite: e.is_favorite ? '是' : '否',
     createdAt: formatTime(e.created_at),
     updatedAt: formatTime(e.updated_at),

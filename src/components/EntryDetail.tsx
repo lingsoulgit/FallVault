@@ -4,7 +4,8 @@ import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { getEntryTags, moveEntryToTrash } from '@/lib/db';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { recoverEntryIcon } from '@/lib/iconStore';
+import { getEntryIconUrl } from '@/lib/entryIcon';
 import { getShareableOtpAuthUri, getTotpPeriod, getTotpWithRemaining } from '@/lib/totp';
 import type { Entry } from '@/types';
 import { setFillTarget } from '@/lib/autofill';
@@ -12,17 +13,6 @@ import { openExternalWebsite } from '@/lib/openExternal';
 import { TotpQrTools } from '@/components/TotpQrTools';
 import { startWindowDragFromBackdrop } from '@/lib/windowDrag';
 
-function getFaviconUrl(website: string): string | null {
-  if (!website) return null;
-  try {
-    let url = website;
-    if (!url.startsWith('http')) url = `https://${url}`;
-    const domain = new URL(url).hostname;
-    return `https://www.google.com/s2/favicons?domain=${domain}&sz=64`;
-  } catch {
-    return null;
-  }
-}
 
 export function EntryDetail() {
   const {
@@ -36,6 +26,8 @@ export function EntryDetail() {
 
   const [showPassword, setShowPassword] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [iconError, setIconError] = useState(false);
+  useEffect(() => setIconError(false), [entry?.icon, entry?.website, entry?.icon_file, entry?.icon_revision]);
   const [totp, setTotp] = useState<{ code: string; remaining: number; period: number } | null>(null);
 
   // 打开时重置显示状态
@@ -75,11 +67,8 @@ export function EntryDetail() {
 
   if (!isDetailOpen || !entry) return null;
 
-  const faviconUrl = getFaviconUrl(entry.website);
   const hasCustomIcon = entry.icon && entry.icon !== 'Lock' && entry.icon !== '';
-  const customIconUrl = hasCustomIcon
-    ? (entry.icon.startsWith('http') ? entry.icon : convertFileSrc(entry.icon))
-    : null;
+  const customIconUrl = getEntryIconUrl(entry.icon, entry.website, entry.icon_file, entry.icon_revision);
 
   const handleCopy = async (text: string, field: string) => {
     await writeText(text);
@@ -145,6 +134,8 @@ export function EntryDetail() {
           title: entry.title,
           website: entry.website,
           icon: entry.icon || '',
+          icon_file: entry.icon_file || '',
+          domain: entry.domain || '',
           folder_id: entry.folder_id,
           is_favorite: entry.is_favorite,
           customFields: entry.customFields?.map((field) => ({ key: field.key, value: '' })) || [],
@@ -200,10 +191,8 @@ export function EntryDetail() {
         <div className="flex items-center gap-3.5 pr-8">
           <div className="w-14 h-14 rounded-2xl flex items-center justify-center flex-shrink-0 overflow-hidden"
             style={{ background: hasCustomIcon ? 'transparent' : 'var(--mint-dim)', boxShadow: '0 0 16px rgba(210,210,220,0.18)' }}>
-            {customIconUrl ? (
-              <img src={customIconUrl} alt="" className="w-full h-full object-cover" />
-            ) : faviconUrl ? (
-              <img src={faviconUrl} alt="" className="w-7 h-7 object-contain" onError={() => {}} />
+            {customIconUrl && !iconError ? (
+              <img src={customIconUrl} alt="" className="w-full h-full object-cover" onError={() => { setIconError(true);void recoverEntryIcon(entry.id).catch(console.warn); }} />
             ) : (
               <Lock size={22} style={{ color: 'var(--mint)' }} />
             )}

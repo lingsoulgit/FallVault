@@ -10,6 +10,10 @@ mod vault_rekey;
 mod backup_snapshot;
 mod backup_transport;
 mod website_metadata;
+mod favicon;
+mod icon_assets;
+mod icon_visual;
+mod icon_schema;
 use autofill::{start_autofill, AutofillState, FillTarget};
 pub use github_backup::*;
 use screen_capture::{
@@ -19,7 +23,10 @@ use screen_capture::{
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
-use website_metadata::fetch_website_title;
+use website_metadata::fetch_website_metadata;
+use favicon::{fetch_verified_favicon, fetch_icon_image};
+use icon_schema::migrate_entry_icons;
+use icon_assets::{store_icon_data, release_icon_lease, read_icon_preview, read_local_icon, collect_unused_icons, normalize_icon_assets, prefer_icon_asset, commit_icon_recovery};
 
 use std::process::Command;
 use tauri::{
@@ -361,7 +368,18 @@ fn main() {
             capture_screen_region,
             show_screen_capture,
             finish_screen_capture,
-            fetch_website_title,
+            fetch_website_metadata,
+            fetch_verified_favicon,
+            fetch_icon_image,
+            store_icon_data,
+            release_icon_lease,
+            read_icon_preview,
+            read_local_icon,
+            collect_unused_icons,
+            normalize_icon_assets,
+            migrate_entry_icons,
+            commit_icon_recovery,
+            prefer_icon_asset,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

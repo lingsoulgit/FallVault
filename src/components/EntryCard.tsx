@@ -4,7 +4,8 @@ import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { moveEntryToTrash } from '@/lib/db';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { recoverEntryIcon } from '@/lib/iconStore';
+import { getEntryIconUrl } from '@/lib/entryIcon';
 import { GlareHover } from '@/components/GlareHover';
 import { getTotpWithRemaining } from '@/lib/totp';
 import { ClickSpark } from '@/components/ClickSpark';
@@ -12,21 +13,11 @@ import type { Entry } from '@/types';
 import { setFillTarget } from '@/lib/autofill';
 import { openExternalWebsite } from '@/lib/openExternal';
 
-function getFaviconUrl(website: string): string | null {
-  if (!website) return null;
-  try {
-    let url = website;
-    if (!url.startsWith('http')) url = `https://${url}`;
-    const domain = new URL(url).hostname;
-    return `https://www.google.com/s2/favicons?domain=${domain}&sz=64`;
-  } catch {
-    return null;
-  }
-}
 
 // 检测图片加载失败的 Hook
-function useImgError() {
+function useImgError(source: string | null) {
   const [error, setError] = useState(false);
+  useEffect(() => setError(false), [source]);
   const onError = () => setError(true);
   return { error, onError };
 }
@@ -67,14 +58,10 @@ export function EntryCard({ entry, index = 0, dragHandleRef }: {
     return () => { cancelled = true; clearInterval(t); };
   }, [entry.totp_secret]);
 
-  const faviconUrl = getFaviconUrl(entry.website);
   const hasCustomIcon = entry.icon && entry.icon !== 'Lock' && entry.icon !== '';
-  const customIconUrl = hasCustomIcon
-    ? (entry.icon.startsWith('http') ? entry.icon : convertFileSrc(entry.icon))
-    : null;
+  const customIconUrl = getEntryIconUrl(entry.icon, entry.website, entry.icon_file, entry.icon_revision);
 
-  const faviconError = useImgError();
-  const customError = useImgError();
+  const customError = useImgError(customIconUrl);
 
   const handleCopy = async (text: string, field: string) => {
     await writeText(text);
@@ -187,9 +174,7 @@ export function EntryCard({ entry, index = 0, dragHandleRef }: {
                 }}
               >
                 {customIconUrl && !customError.error ? (
-                  <img src={customIconUrl} alt="" className="w-full h-full object-cover" onError={customError.onError} />
-                ) : faviconUrl && !faviconError.error ? (
-                  <img src={faviconUrl} alt="" className="w-5 h-5 object-contain" onError={faviconError.onError} />
+                  <img src={customIconUrl} alt="" className="w-full h-full object-cover" onError={() => { customError.onError();void recoverEntryIcon(entry.id).catch(console.warn); }} />
                 ) : (
                   <Lock size={15} style={{ color: 'var(--mint)' }} />
                 )}

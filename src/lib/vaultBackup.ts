@@ -1,3 +1,5 @@
+import { getWebsiteDomain, isManagedIcon } from './entryIcon';
+import { initializeIconStore } from './iconStore';
 // .fvault 加密备份：导出（含附件）与恢复
 // v2：加密完整快照 + 同级 objects/ 独立加密附件；仍支持读取旧版内嵌备份。
 // 备份密码通过 PBKDF2(15万次) 派生密钥 → 随机 data key 加密数据 → data key 抛加密存文件头
@@ -395,11 +397,13 @@ async function applyBackupContent(password: string, text: string): Promise<Resto
       continue;
     }
     const r = await d.execute(
-      `INSERT INTO entries (title, username, password, totp_secret, website, notes, icon, folder_id, is_favorite, created_at, updated_at, custom_fields)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO entries (title, username, password, totp_secret, website, domain, notes, icon, icon_file, folder_id, is_favorite, created_at, updated_at, custom_fields)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         e.title, await enc(e.username), await enc(e.password), await enc(e.totp_secret),
-        e.website, await enc(e.notes), e.icon || 'Lock',
+        e.website, getWebsiteDomain(e.website || ''), await enc(e.notes),
+        isManagedIcon(e.icon) || /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(e.icon || '') ? '' : e.icon || 'Lock',
+        isManagedIcon(e.icon) || /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(e.icon || '') ? e.icon : '',
         e.folder_id != null ? (folderIdMap.get(e.folder_id) ?? null) : null,
         e.is_favorite ? 1 : 0, e.created_at || '', e.updated_at || '',
         e.custom_fields?.length ? await enc(JSON.stringify(e.custom_fields)) : '',
@@ -432,5 +436,6 @@ async function applyBackupContent(password: string, text: string): Promise<Resto
   }
 
   if (foldersAdded > 0 || tagsAdded > 0 || newEntries > 0) markVaultChanged();
+  await initializeIconStore().catch((error) => console.warn('Imported icon initialization deferred:', error));
   return { entries: data.entries.length, folders: data.folders.length, tags: data.tags.length, newEntries, skippedEntries: skipped };
 }

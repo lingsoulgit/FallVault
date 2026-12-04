@@ -7,6 +7,9 @@ import { readFileBytes, writeFileBytes, readTextFile, writeTextFile, mkdirAll, r
 import { storeFile, readStoredFile, sealSnapshot, openSnapshot, type FileRef, type ObjectRef } from './backupObjects';
 import { markVaultChanged } from './vaultChange';
 import type { AppSettings } from '@/types';
+import { getWebsiteDomain, isManagedIcon } from './entryIcon';
+import { getIconsDir } from './mediaPaths';
+import { prepareIconBytes, collectUnusedIcons, initializeIconStore, type PreparedIcon } from './iconStore';
 
 type Row = Record<string, any>;
 type Tables = Record<string, Row[]>;
@@ -29,6 +32,11 @@ export function backupRoot(path: string): string {
 }
 const localPath = (s: unknown): s is string => typeof s === 'string' && /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(s);
 const sensitiveFields = ['username', 'password', 'notes', 'totp_secret', 'custom_fields'];
+async function verifyIconBytes(source: string, bytes: Uint8Array): Promise<void> {
+  if (!isManagedIcon(source)) return;
+  const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256',new Uint8Array(bytes).buffer))].map(v=>v.toString(16).padStart(2,'0')).join('');
+  if (source !== `icon_${digest}.${source.split('.').pop()}`) throw new Error(`图标内容校验失败：${source}`);
+}
 let building: Promise<unknown> = Promise.resolve();
 
 // Serialize snapshots so a background timer and manual backup cannot race the
@@ -48,7 +56,7 @@ async function build(password: string, root: string, includeAttachments: boolean
   const raw = await invoke<Tables>('read_backup_snapshot', { db });
   const tables: Tables = JSON.parse(JSON.stringify(raw));
   // Transactional settings handoff markers are local crash-recovery state.
-  tables.app_metadata = tables.app_metadata.filter(row => row.key !== 'restore_settings_pending');
+  tables.app_metadata = tables.app_metadata.filter(row => row.key !== 'restore_settings_pending' && !row.key.startsWith('icon_recovery:'));
   const settings: Partial<AppSettings> = JSON.parse(JSON.stringify(useAppStore.getState().settings));
   // Device-specific paths and Windows credential references never travel.
   delete settings.dataDir;
@@ -59,11 +67,12 @@ async function build(password: string, root: string, includeAttachments: boolean
   try { cache = JSON.parse(await decryptField(key, await readTextFile(`${root}/.object-index`))); } catch { /* new store / changed master key */ }
   const files: Snapshot['files'] = [];
   const seen = new Set<string>();
-  const addFile = async (source: string, kind: 'attachment' | 'media') => {
+  const addFile = async (source: string, kind: 'attachment' | 'media', path = source) => {
     if (seen.has(source)) return;
     try {
-      let bytes = await readFileBytes(source);
+      let bytes = await readFileBytes(path);
       if (kind === 'attachment') bytes = await decryptAttachment(bytes);
+      else await verifyIconBytes(source,bytes);
       files.push({ source, kind, content: await storeFile(root, bytes, cache) });
       seen.add(source);
     } catch (error) {
@@ -78,7 +87,8 @@ async function build(password: string, root: string, includeAttachments: boolean
     }
     row.custom_fields = row.custom_fields ? JSON.parse(row.custom_fields) : [];
     if (!Array.isArray(row.custom_fields)) throw new Error(`账号 ${row.id} 自定义字段损坏`);
-    if (localPath(row.icon)) await addFile(row.icon, 'media');
+    if (isManagedIcon(row.icon_file)) await addFile(row.icon_file, 'media', `${await getIconsDir()}/${row.icon_file}`);
+    else if (localPath(row.icon_file)) await addFile(row.icon_file, 'media');
   }
   for (const row of tables.password_history) {
     if (isEncryptedField(row.old_password)) row.old_password = await decryptField(key, row.old_password);
@@ -92,7 +102,7 @@ async function build(password: string, root: string, includeAttachments: boolean
   tables.fly_meta = tables.fly_meta.filter(row => ['ios_bank_cards', 'ios_extras'].includes(row.key));
   const objects = [...new Set(files.flatMap(file => file.content.chunks.map(c => c.id)))].sort();
   const data: Snapshot = {
-    app: 'FallVault', version: '2', exportedAt: new Date().toISOString(), objects,
+    app: 'FallVault', version: '3', exportedAt: new Date().toISOString(), objects,
     folders: tables.folders, tags: tables.tags,
     // Keep the account preview used by the recovery/inspection tools compatible.
     entries: tables.entries.map(e => ({ ...e, tag_ids: tables.entry_tags.filter(t => t.entry_id === e.id).map(t => t.tag_id) })),
@@ -109,12 +119,21 @@ export async function restoreSnapshot(password: string, text: string, root: stri
   const key = getMasterKey();
   if (!key) throw new Error('保险库未解锁');
   const data = await openSnapshot<Snapshot>(text, password);
-  if (data.app !== 'FallVault' || data.version !== '2' || !data.tables || !Array.isArray(data.files)) throw new Error('完整快照格式无效');
+  if (data.app !== 'FallVault' || !['2','3'].includes(data.version) || !data.tables || !Array.isArray(data.files)) throw new Error('完整快照格式无效');
   const db = await getDbPath();
   const before = await invoke<Tables>('read_backup_snapshot', { db });
   const tables = data.tables;
+  // Upgrade older snapshots before staging, keeping remote sources intact.
+  for (const entry of tables.entries) {
+    if (data.version === '3' && (typeof entry.domain !== 'string' || typeof entry.icon_file !== 'string')) throw new Error('快照缺少图标来源或文件字段');
+    entry.domain = getWebsiteDomain(entry.website || '');
+    if (entry.icon_file === undefined) {
+      entry.icon_file = localPath(entry.icon) || isManagedIcon(entry.icon) ? entry.icon : '';
+      if (entry.icon_file) entry.icon = '';
+    }
+  }
   const required = new Set<string>(tables.attachments.map(a => a.file_path));
-  for (const e of tables.entries) if (localPath(e.icon)) required.add(e.icon);
+  for (const e of tables.entries) if (localPath(e.icon_file) || isManagedIcon(e.icon_file)) required.add(e.icon_file);
   for (const media of [data.settings.background, ...(data.settings.customBackgrounds || [])]) {
     if (localPath(media?.source)) required.add(media.source);
   }
@@ -129,9 +148,20 @@ export async function restoreSnapshot(password: string, text: string, root: stri
   const staged: string[] = [];
   const mapped = new Map<string, string>();
   let committed = false;
+  const iconSources = new Set(tables.entries.map(e => e.icon_file).filter((icon) => localPath(icon) || isManagedIcon(icon)));
+  const otherMedia = new Set([data.settings.background, ...(data.settings.customBackgrounds || [])].map(item => item?.source));
+  const icons = new Map<string, string>();
+  const iconLeases: PreparedIcon[] = [];
   try {
     for (const file of data.files) {
       const bytes = await readStoredFile(root, file.content);
+      if (file.kind === 'media' && iconSources.has(file.source)) {
+        await verifyIconBytes(file.source,bytes);
+        const prepared = await prepareIconBytes(bytes);
+        iconLeases.push(prepared);
+        icons.set(file.source, prepared.icon_file);
+        if (!otherMedia.has(file.source)) continue;
+      }
       const ext = file.source.match(/\.[a-z0-9]{1,12}$/i)?.[0] || '.bin';
       const folder = file.kind === 'attachment' ? 'attachments' : 'media/restored';
       await mkdirAll(`${destination}/${folder}`);
@@ -146,7 +176,8 @@ export async function restoreSnapshot(password: string, text: string, root: stri
         const value = field === 'custom_fields' ? JSON.stringify(e[field] || []) : (e[field] || '');
         e[field] = value ? await encryptField(key, value) : '';
       }
-      if (mapped.has(e.icon)) e.icon = mapped.get(e.icon);
+      if (icons.has(e.icon_file)) e.icon_file = icons.get(e.icon_file);
+      else if (mapped.has(e.icon_file)) e.icon_file = mapped.get(e.icon_file);
     }
     for (const h of tables.password_history) h.old_password = h.old_password ? await encryptField(key, h.old_password) : '';
     for (const a of tables.attachments) {
@@ -170,7 +201,7 @@ export async function restoreSnapshot(password: string, text: string, root: stri
     const encoded = JSON.stringify(nextSettings);
     localStorage.setItem('fallvault-restore-probe', encoded);
     localStorage.removeItem('fallvault-restore-probe');
-    tables.app_metadata = tables.app_metadata.filter(row => row.key !== 'restore_settings_pending');
+    tables.app_metadata = tables.app_metadata.filter(row => row.key !== 'restore_settings_pending' && !row.key.startsWith('icon_recovery:'));
     tables.app_metadata.push({ key: 'restore_settings_pending', value: encoded });
     if (!tables.app_metadata.some(row => row.key === 'default_tags_seeded')) tables.app_metadata.push({ key: 'default_tags_seeded', value: '1' });
     // An old snapshot must not immediately trigger the existing 30-day trash
@@ -184,6 +215,7 @@ export async function restoreSnapshot(password: string, text: string, root: stri
     localStorage.setItem('fallvault-settings', encoded);
     useAppStore.getState().updateSettings(nextSettings);
     await finishRestoredSettings();
+    await initializeIconStore().catch((error) => console.warn('Restored icon initialization deferred:', error));
     // Make restored objects reusable for subsequent snapshots on this computer.
     try {
       const backupDir = await getBackupDir();
@@ -207,6 +239,9 @@ export async function restoreSnapshot(password: string, text: string, root: stri
       for (const path of staged) await removePath(path).catch(() => {});
     }
     throw error;
+  } finally {
+    for (const prepared of iconLeases) if (prepared.lease !== undefined) await invoke('release_icon_lease', { lease: prepared.lease });
+    await collectUnusedIcons().catch((error) => console.warn('Restored icon collection deferred:', error));
   }
 }
 

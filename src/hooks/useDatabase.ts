@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { initDatabase } from '@/lib/db';
 import { useAppStore } from '@/stores/appStore';
+import { initializeIconStore } from '@/lib/iconStore';
 
 export function useDatabase() {
   const refreshAll = useAppStore((s) => s.refreshAll);
@@ -14,6 +15,7 @@ export function useDatabase() {
       await initDatabase();
       const { finishRestoredSettings } = await import('@/lib/snapshotBackup');
       await finishRestoredSettings();
+      await initializeIconStore().catch((error) => console.warn('Icon initialization deferred:', error));
       if (mounted) {
         await refreshAll();
       }

@@ -21,9 +21,12 @@ export interface Entry {
   username: string;
   password: string;
   website: string;
+  domain?: string;
   notes: string;
   totp_secret?: string;
   icon: string;
+  icon_file?: string;
+  icon_revision?: number; // local rendering cache-buster after background repair
   folder_id: number | null;
   is_favorite: boolean;
   sort_order?: number;

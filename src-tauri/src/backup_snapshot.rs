@@ -24,9 +24,11 @@ const TABLES: &[(&str, &[&str])] = &[
             "username",
             "password",
             "website",
+            "domain",
             "notes",
             "totp_secret",
             "icon",
+            "icon_file",
             "folder_id",
             "is_favorite",
             "sort_order",
@@ -211,6 +213,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query("INSERT INTO entries(id,title,website,domain,icon,icon_file,deleted_at) VALUES(3,'source','https://example.com','example.com','https://cdn.example/icon.png','icon_shared.png','old-trash')").execute(&pool).await.unwrap();
             let mut tx = pool.begin().await.unwrap();
             let before = read_snapshot(&mut tx).await.unwrap();
             tx.commit().await.unwrap();
@@ -222,6 +225,19 @@ mod tests {
                 {"id":20,"name":"parent","icon":"Folder","parent_id":null,"sort_order":0,"created_at":"time"}
             ]);
             replace_snapshot(&pool, &before, &next).await.unwrap();
+            let preserved =
+                sqlx::query("SELECT domain,icon,icon_file,deleted_at FROM entries WHERE id=3")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            use sqlx::Row;
+            assert_eq!(preserved.get::<String, _>("domain"), "example.com");
+            assert_eq!(
+                preserved.get::<String, _>("icon"),
+                "https://cdn.example/icon.png"
+            );
+            assert_eq!(preserved.get::<String, _>("icon_file"), "icon_shared.png");
+            assert_eq!(preserved.get::<String, _>("deleted_at"), "old-trash");
             let salt: String =
                 sqlx::query_scalar("SELECT value FROM fly_meta WHERE key='master_salt'")
                     .fetch_one(&pool)
