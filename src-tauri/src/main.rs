@@ -4,6 +4,7 @@
 
 // 半自动浏览器填充：全局热键（默认 Ins）→ 把待填账号/密码粘贴进当前焦点输入框
 mod autofill;
+mod background;
 mod github_backup;
 mod screen_capture;
 mod vault_rekey;
@@ -215,6 +216,7 @@ fn set_quick_open_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<(), St
     }
     gs.on_shortcut(hotkey.as_str(), move |app, _shortcut, _event| {
         if let Some(w) = app.get_webview_window("main") {
+            background::wake_main(app);
             let _ = w.show();
             let _ = w.unminimize();
             let _ = w.set_focus();
@@ -225,6 +227,7 @@ fn set_quick_open_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<(), St
 
 // 托盘左键和菜单共用恢复逻辑，保留关闭到托盘后的密码验证策略。
 fn show_main_window_from_tray(app: &tauri::AppHandle) {
+    background::wake_main(app);
     if let Some(w) = app.get_webview_window("main") {
         // 已可见（包括最小化）：恢复并聚焦，不重新锁定。
         if w.is_visible().unwrap_or(false) {
@@ -251,6 +254,7 @@ fn main() {
     tauri::Builder::default()
         // 单实例：多次双击 exe 只保留一个应用，新实例聚焦已有窗口并退出
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            background::wake_main(app);
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
                 let _ = w.unminimize();
@@ -265,6 +269,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::new(AutofillState::new()))
         .manage(Arc::new(ScreenCaptureState::default()))
+        .manage(background::MainBackgroundState::default())
         .manage(Arc::new(LockPolicy {
             grace_enabled: Mutex::new(false),
         }))
@@ -293,7 +298,9 @@ fn main() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show_main_window_from_tray(app),
                     "lock" => {
+                        background::wake_main(app);
                         let _ = app.emit("fallvault:lock", ());
+                        background::schedule_background(app);
                     }
                     "quit" => {
                         std::process::exit(0);
@@ -314,9 +321,16 @@ fn main() {
                             .lock()
                             .unwrap();
                         if !grace {
+                            background::wake_main(&app_handle);
                             let _ = app_handle.emit("fallvault:lock", ());
                         }
                         let _ = win.hide();
+                        background::schedule_background(&app_handle);
+                    }
+                    match event {
+                        WindowEvent::Focused(true) => background::wake_main(&app_handle),
+                        WindowEvent::Focused(false) | WindowEvent::Resized(_) => background::schedule_background(&app_handle),
+                        _ => {}
                     }
                 });
             }
@@ -352,6 +366,7 @@ fn main() {
             set_autofill_options,
             set_grace_enabled,
             set_quick_open_hotkey,
+            background::set_main_background_policy,
             github_list_repos,
             github_upload_backup,
             github_download_backup,

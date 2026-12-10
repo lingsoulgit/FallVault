@@ -161,6 +161,7 @@ pub struct ScreenCaptureInfo {
     session_id: String,
     owner_id: String,
     ready: bool,
+    stage: &'static str,
     pub is_en: bool,
     x: i32,
     y: i32,
@@ -173,6 +174,12 @@ pub struct ScreenCaptureState {
     info: Mutex<Option<ScreenCaptureInfo>>,
     prepared: Mutex<Option<(String, bool)>>,
     released_owners: Mutex<VecDeque<String>>,
+}
+
+impl ScreenCaptureState {
+    pub fn is_active(&self) -> bool {
+        self.info.lock().unwrap().is_some()
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -228,6 +235,42 @@ struct ScreenCaptureResult {
 
 fn capture_label(session_id: &str) -> String {
     format!("screen-capture-{session_id}")
+}
+
+// The native window stays hidden; only its renderer is resumed so startup/IPC can run.
+async fn wake_capture_renderer(window: &tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        use windows::core::Interface;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        window
+            .with_webview(move |view| unsafe {
+                let result = (|| -> windows::core::Result<()> {
+                    let controller = view.controller();
+                    let core = controller.CoreWebView2()?;
+                    core.cast::<ICoreWebView2_3>()?.Resume()?;
+                    if let Ok(memory) = core.cast::<ICoreWebView2_19>() {
+                        memory.SetMemoryUsageTargetLevel(
+                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                        )?;
+                    }
+                    controller.SetIsVisible(true)
+                })();
+                let _ = sender.send(result.map_err(|error| error.to_string()));
+            })
+            .map_err(|error| error.to_string())?;
+        tauri::async_runtime::spawn_blocking(move || {
+            receiver
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| "唤醒截图渲染器超时".to_string())?
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+    Ok(())
 }
 
 // Taking the session first makes late callbacks and repeated cleanup harmless.
@@ -343,6 +386,12 @@ pub async fn prepare_screen_capture(app: AppHandle, owner_id: String) -> Result<
                 .is_some_and(|(id, _)| id == &owner_id)
             {
                 let _ = window.destroy();
+                return Ok(());
+            }
+            if let Err(error) = wake_capture_renderer(&window).await {
+                take_prepared(&state, &owner_id);
+                let _ = window.destroy();
+                return Err(format!("唤醒截图页面：{error}"));
             }
             Ok(())
         }
@@ -392,6 +441,7 @@ pub async fn release_screen_capture(app: AppHandle, owner_id: String) -> Result<
 }
 
 fn restore_main_window(app: &AppHandle) {
+    crate::background::wake_main(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -549,6 +599,7 @@ pub async fn open_screen_capture(
         session_id: session_id.clone(),
         owner_id: owner_id.clone(),
         ready: false,
+        stage: "加载截图页面",
         is_en,
         x: position.x,
         y: position.y,
@@ -561,20 +612,24 @@ pub async fn open_screen_capture(
     thread::spawn(move || {
         for tick in 0..1800 {
             thread::sleep(Duration::from_millis(100));
-            let expired = {
+            let expired_stage = {
                 let state = watchdog_app.state::<Arc<ScreenCaptureState>>();
                 let info = state.info.lock().unwrap();
                 let Some(info) = info.as_ref().filter(|info| info.session_id == watchdog_id) else {
                     return;
                 };
-                (!info.ready && tick >= 119) || tick == 1799
+                if (!info.ready && tick >= 119) || tick == 1799 {
+                    Some(info.stage)
+                } else {
+                    None
+                }
             };
-            if expired {
+            if let Some(stage) = expired_stage {
                 let _ = end_capture(
                     &watchdog_app,
                     &watchdog_id,
                     "error".into(),
-                    Some("截图会话超时，已清理截图窗口".into()),
+                    Some(format!("截图超时：{stage}，已清理截图窗口")),
                 );
                 return;
             }
@@ -587,6 +642,21 @@ pub async fn open_screen_capture(
             &session_id,
             "error".into(),
             Some(format!("准备截图窗口：{error}")),
+        );
+        return Err(error);
+    }
+    // Warm windows may have become inactive since loading; wake before waiting for JS.
+    let wake_result = match app.get_webview_window(&capture_label(&owner_id)) {
+        Some(window) => wake_capture_renderer(&window).await,
+        // A concurrent prewarm may still be building it; that builder wakes it on completion.
+        None => Ok(()),
+    };
+    if let Err(error) = wake_result {
+        let _ = end_capture(
+            &app,
+            &session_id,
+            "error".into(),
+            Some(format!("唤醒截图页面：{error}")),
         );
         return Err(error);
     }
@@ -619,14 +689,13 @@ pub async fn open_screen_capture(
         .get_webview_window(&capture_label(&owner_id))
         .ok_or("找不到截图窗口")?;
 
-    if !capture_state
-        .info
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|info| info.session_id == session_id)
     {
-        return Err("截图准备超时".into());
+        let mut info = capture_state.info.lock().unwrap();
+        let info = info
+            .as_mut()
+            .filter(|info| info.session_id == session_id)
+            .ok_or("截图准备超时")?;
+        info.stage = "等待截图页面响应";
     }
     if let Err(error) = capture_window.set_position(position) {
         let _ = end_capture(
@@ -659,14 +728,13 @@ pub fn get_screen_capture_info(
     capture_state: State<'_, Arc<ScreenCaptureState>>,
     session_id: String,
 ) -> Result<ScreenCaptureInfo, String> {
-    capture_state
-        .inner()
-        .info
-        .lock()
-        .unwrap()
-        .clone()
+    let mut info = capture_state.info.lock().unwrap();
+    let info = info
+        .as_mut()
         .filter(|info| info.session_id == session_id)
-        .ok_or_else(|| "找不到截图会话".to_string())
+        .ok_or("找不到截图会话")?;
+    info.stage = "等待抓取屏幕";
+    Ok(info.clone())
 }
 
 #[tauri::command]
@@ -675,14 +743,15 @@ pub async fn capture_screen_region(
     capture_state: State<'_, Arc<ScreenCaptureState>>,
     session_id: String,
 ) -> Result<Response, String> {
-    let info = capture_state
-        .inner()
-        .info
-        .lock()
-        .unwrap()
-        .clone()
-        .filter(|info| info.session_id == session_id)
-        .ok_or_else(|| "找不到截图会话".to_string())?;
+    let info = {
+        let mut info = capture_state.info.lock().unwrap();
+        let info = info
+            .as_mut()
+            .filter(|info| info.session_id == session_id)
+            .ok_or("找不到截图会话")?;
+        info.stage = "淡出并抓取屏幕";
+        info.clone()
+    };
     let (x, y, width, height) = (info.x, info.y, info.width, info.height);
     if width == 0 || height == 0 {
         return Err("屏幕尺寸无效".to_string());
@@ -705,15 +774,13 @@ pub async fn capture_screen_region(
     let capture_result: Result<Vec<u8>, String> = Err("区域截图目前仅支持 Windows".to_string());
 
     let mut bmp = capture_result?;
-    if !capture_state
-        .info
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|info| info.session_id == session_id)
     {
-        bmp.fill(0);
-        return Err("截图会话已结束".into());
+        let mut info = capture_state.info.lock().unwrap();
+        let Some(info) = info.as_mut().filter(|info| info.session_id == session_id) else {
+            bmp.fill(0);
+            return Err("截图会话已结束".into());
+        };
+        info.stage = "解码并绘制截图";
     }
 
     // Send an in-memory BMP, avoiding the debug build's full-screen pixel conversion loop.
@@ -758,6 +825,7 @@ pub async fn show_screen_capture(app: AppHandle, session_id: String) -> Result<(
         .filter(|info| info.session_id == session_id)
     {
         info.ready = true;
+        info.stage = "框选二维码";
     }
     app.emit_to(
         "main",
@@ -794,6 +862,7 @@ mod tests {
             session_id: "current-session".into(),
             owner_id: "current-owner".into(),
             ready: false,
+            stage: "加载截图页面",
             is_en: false,
             x: 0,
             y: 0,
@@ -877,6 +946,7 @@ mod tests {
             session_id: "new".into(),
             owner_id: "owner".into(),
             ready: false,
+            stage: "加载截图页面",
             is_en: false,
             x: 0,
             y: 0,

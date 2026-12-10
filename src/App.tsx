@@ -35,6 +35,13 @@ function App() {
   const [locked, setLocked] = useState(true);
   const [importOpen, setImportOpen] = useState(false);
 
+  // Preserve grace timers and GitHub backup scheduling/in-flight work while reducing memory.
+  useEffect(() => {
+    const cfg = settings.githubAutoBackup;
+    const backupScheduled = cfg.enabled && !!cfg.repo && !!cfg.tokenLabel;
+    void invoke('set_main_background_policy', { allowSuspend: locked && !backupScheduled }).catch(console.error);
+  }, [locked, settings.githubAutoBackup.enabled, settings.githubAutoBackup.repo, settings.githubAutoBackup.tokenLabel]);
+
   useEffect(() => {
     if (locked) useIntegrityStore.getState().setOpen(false);
   }, [locked]);

@@ -47,20 +47,39 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
   const captureUnlistenRef = useRef<null | (() => void)>(null);
   const captureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const captureSessionRef = useRef<string | null>(null);
-  const captureOwnerRef = useRef<string>(crypto.randomUUID());
+  const captureOwnerRef = useRef<string>('');
 
   useEffect(() => {
     if (shareOnly) return;
-    const ownerId = crypto.randomUUID();
-    captureOwnerRef.current = ownerId;
-    void invoke('prepare_screen_capture', { ownerId }).catch((error) => console.warn('Capture preparation failed:', error));
-    return () => {
-      const currentOwnerId = captureOwnerRef.current;
+    const releaseOwner = () => {
+      const ownerId = captureOwnerRef.current;
       captureOwnerRef.current = '';
-      void invoke('release_screen_capture', { ownerId }).catch(console.error);
-      if (currentOwnerId && currentOwnerId !== ownerId) {
-        void invoke('release_screen_capture', { ownerId: currentOwnerId }).catch(console.error);
-      }
+      if (ownerId) void invoke('release_screen_capture', { ownerId }).catch(console.error);
+    };
+    const prepareForeground = () => {
+      if (document.visibilityState !== 'visible' || !document.hasFocus()
+          || captureSessionRef.current || captureOwnerRef.current) return;
+      const ownerId = crypto.randomUUID();
+      captureOwnerRef.current = ownerId;
+      void invoke('prepare_screen_capture', { ownerId }).catch((error) => console.warn('Capture preparation failed:', error));
+    };
+    const releaseBackground = () => {
+      // Hiding the main window is part of capture; never tear down that active session.
+      if (!captureSessionRef.current) releaseOwner();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') releaseBackground();
+      else prepareForeground();
+    };
+    window.addEventListener('focus', prepareForeground);
+    window.addEventListener('blur', releaseBackground);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    prepareForeground();
+    return () => {
+      window.removeEventListener('focus', prepareForeground);
+      window.removeEventListener('blur', releaseBackground);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      releaseOwner();
     };
   }, [shareOnly]);
 
@@ -162,6 +181,7 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
 
   const handleScreenCapture = async () => {
     if (busy || captureSessionRef.current) return;
+    if (!captureOwnerRef.current) captureOwnerRef.current = crypto.randomUUID();
     const sessionId = crypto.randomUUID();
     captureSessionRef.current = sessionId;
     setBusy('screen');

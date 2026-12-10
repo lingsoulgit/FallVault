@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { X } from 'lucide-react';
 import jsQR from 'jsqr';
+import { keepCaptureWindowReady } from '@/lib/captureReadiness';
 
 interface ScreenCaptureFrame {
   width: number;
@@ -30,8 +31,12 @@ export function ScreenCaptureOverlay() {
   useEffect(() => {
     let disposed = false;
     const cleanup: Array<() => void> = [];
+    const readiness = keepCaptureWindowReady(navigator.locks, ownerId);
+    // This is only an extra freeze exemption; it must not gate listener registration.
+    void readiness.ready.catch((error) => console.warn('Capture readiness lock unavailable:', error));
     void (async () => {
       try {
+        if (disposed) return;
         cleanup.push(await listen<string>('fallvault:screen-capture-start', ({ payload }) => {
           if (!disposed) setSessionId(payload);
         }));
@@ -40,12 +45,16 @@ export function ScreenCaptureOverlay() {
         }));
         if (!disposed) await invoke('screen_capture_loaded', { ownerId });
       } catch (error) {
-        console.error('Unable to prepare capture overlay:', error);
+        if (!disposed) console.error('Unable to prepare capture overlay:', error);
       } finally {
         if (disposed) cleanup.forEach((unlisten) => unlisten());
       }
     })();
-    return () => { disposed = true; cleanup.forEach((unlisten) => unlisten()); };
+    return () => {
+      disposed = true;
+      readiness.release();
+      cleanup.forEach((unlisten) => unlisten());
+    };
   }, []);
   return sessionId ? <CaptureSession key={sessionId} sessionId={sessionId} /> : null;
 }

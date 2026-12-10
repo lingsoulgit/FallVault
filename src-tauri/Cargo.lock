@@ -1315,6 +1315,8 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-sql",
+ "webview2-com",
+ "windows",
  "windows-sys 0.52.0",
 ]
 

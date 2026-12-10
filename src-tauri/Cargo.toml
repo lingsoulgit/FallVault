@@ -43,3 +43,5 @@ custom-protocol = ["tauri/custom-protocol"]
 # Use Windows certificate-chain validation (including intermediate certificates).
 [target.'cfg(windows)'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+webview2-com = "0.38"
+windows = "0.61"

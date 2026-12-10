@@ -12,6 +12,11 @@ const effects = [];
 const listeners = new Set();
 const calls = [];
 const toasts = [];
+const window = new EventTarget();
+const document = new EventTarget();
+let focused = true;
+document.visibilityState = 'visible';
+document.hasFocus = () => focused;
 let cursor = 0;
 let delayRelease = false;
 const pendingReleases = [];
@@ -39,7 +44,7 @@ const compiled = ts.transpileModule(source, {
 }).outputText;
 const exports = {};
 vm.runInNewContext(compiled, {
-  exports, crypto: { randomUUID }, console, setTimeout, clearTimeout,
+  exports, crypto: { randomUUID }, console, setTimeout, clearTimeout, window, document,
   require(name) {
     if (name === 'react') return react;
     if (name === 'react/jsx-runtime') return require(name);
@@ -71,6 +76,13 @@ const emit = (payload) => [...listeners].forEach((callback) => callback({ payloa
 
 await click();
 const first = opens().at(-1).args;
+const releasesBeforeCaptureBlur = calls.filter(({ command }) => command === 'release_screen_capture').length;
+focused = false;
+window.dispatchEvent(new Event('blur'));
+assert.equal(calls.filter(({ command }) => command === 'release_screen_capture').length, releasesBeforeCaptureBlur,
+  'the main window losing focus during capture must not destroy the capture window');
+focused = true;
+window.dispatchEvent(new Event('focus'));
 emit({ sessionId: first.sessionId, outcome: 'ready' });
 emit({ sessionId: first.sessionId, outcome: 'empty' });
 await click();
@@ -87,6 +99,23 @@ emit({ sessionId: second.sessionId, outcome: 'error', value: 'late old error' })
 await click();
 assert.equal(opens().length, 3, 'late old events must not clear the active retry');
 emit({ sessionId: retry.sessionId, outcome: 'decoded', value: 'synthetic-test-key' });
+
+focused = false;
+window.dispatchEvent(new Event('blur'));
+assert.ok(calls.some(({ command, args }) => command === 'release_screen_capture' && args.ownerId === retry.ownerId),
+  'background idle must release the warm capture page and its readiness lock');
+const preparesWhileBackground = calls.filter(({ command }) => command === 'prepare_screen_capture').length;
+document.visibilityState = 'hidden';
+document.dispatchEvent(new Event('visibilitychange'));
+await flush();
+assert.equal(calls.filter(({ command }) => command === 'prepare_screen_capture').length, preparesWhileBackground);
+focused = true;
+document.visibilityState = 'visible';
+window.dispatchEvent(new Event('focus'));
+await click();
+const resumed = opens().at(-1).args;
+assert.notEqual(resumed.ownerId, retry.ownerId, 'foreground restore must prepare a fresh, unfrozen window');
+emit({ sessionId: resumed.sessionId, outcome: 'decoded', value: 'synthetic-test-key' });
 
 await click();
 const last = opens().at(-1).args;
