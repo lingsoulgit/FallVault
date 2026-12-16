@@ -1,8 +1,11 @@
 use crate::autofill::AutofillState;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 use tauri::{ipc::Response, AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(target_os = "windows")]
@@ -161,6 +164,8 @@ pub struct ScreenCaptureInfo {
     session_id: String,
     owner_id: String,
     ready: bool,
+    #[serde(skip)]
+    awaiting_response_since: Option<Instant>,
     stage: &'static str,
     pub is_en: bool,
     x: i32,
@@ -171,8 +176,10 @@ pub struct ScreenCaptureInfo {
 
 #[derive(Default)]
 pub struct ScreenCaptureState {
+    transitions: Mutex<()>,
     info: Mutex<Option<ScreenCaptureInfo>>,
     prepared: Mutex<Option<(String, bool)>>,
+    preparing: Mutex<HashSet<String>>,
     released_owners: Mutex<VecDeque<String>>,
 }
 
@@ -185,6 +192,7 @@ impl ScreenCaptureState {
 #[derive(Debug, PartialEq)]
 enum PreparationClaim {
     Reuse,
+    SkipIdle,
     Create(Option<String>),
 }
 
@@ -192,7 +200,7 @@ fn claim_preparation(
     state: &ScreenCaptureState,
     owner_id: &str,
 ) -> Result<PreparationClaim, String> {
-    let released = state.released_owners.lock().unwrap();
+    let mut released = state.released_owners.lock().unwrap();
     if released.iter().any(|id| id == owner_id) {
         return Err("截图表单已关闭".into());
     }
@@ -207,15 +215,90 @@ fn claim_preparation(
     if prepared.as_ref().is_some_and(|(id, _)| id == owner_id) {
         return Ok(PreparationClaim::Reuse);
     }
+    let mut preparing = state.preparing.lock().unwrap();
+    if preparing.contains(owner_id) {
+        return Err("旧截图窗口仍在创建或清理".into());
+    }
+    // Focus/blur IPC can arrive out of order. Only a user-initiated capture may
+    // replace a different owner. An idle prewarm can be skipped until the click.
+    if session.is_none() && prepared.is_some() {
+        return Ok(PreparationClaim::SkipIdle);
+    }
+    preparing.insert(owner_id.to_string());
     // The active capture owns preparation; an orphaned warm window must not block it.
     let previous = prepared
         .replace((owner_id.to_string(), false))
         .map(|(id, _)| id);
+    // Retire displaced owners before unlocking: their old builder/destroy may still be queued.
+    if let Some(previous) = &previous {
+        remember_released_owner(&mut released, previous);
+    }
     Ok(PreparationClaim::Create(previous))
 }
 
-fn retire_owner(state: &ScreenCaptureState, owner_id: &str) {
-    let mut released = state.released_owners.lock().unwrap();
+struct PreparationGuard<'a> {
+    state: &'a ScreenCaptureState,
+    owner_id: &'a str,
+}
+
+impl Drop for PreparationGuard<'_> {
+    fn drop(&mut self) {
+        self.state.preparing.lock().unwrap().remove(self.owner_id);
+    }
+}
+
+fn begin_capture(
+    state: &ScreenCaptureState,
+    autofill: &AutofillState,
+    info: ScreenCaptureInfo,
+) -> Result<(), String> {
+    let _transition = state.transitions.lock().unwrap();
+    let released = state.released_owners.lock().unwrap();
+    if released.iter().any(|id| id == &info.owner_id) {
+        return Err("截图表单已关闭或请求已过期".into());
+    }
+    let mut current = state.info.lock().unwrap();
+    if current.is_some() {
+        return Err("已有截图正在进行或清理，请稍后重试".into());
+    }
+    let mut busy = autofill.busy.lock().unwrap();
+    if *busy {
+        return Err("自动填充正在进行，请稍后截图".into());
+    }
+    *busy = true;
+    *current = Some(info);
+    Ok(())
+}
+
+fn with_current_capture<T>(
+    state: &ScreenCaptureState,
+    session_id: &str,
+    action: impl FnOnce(ScreenCaptureInfo) -> Result<T, String>,
+) -> Result<T, String> {
+    let _transition = state.transitions.lock().unwrap();
+    let info = state
+        .info
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(|info| info.session_id == session_id)
+        .ok_or("截图会话已结束")?;
+    action(info)
+}
+
+fn capture_expired(info: &ScreenCaptureInfo, elapsed: Duration) -> bool {
+    (!info.ready && elapsed >= Duration::from_secs(12)) || elapsed >= Duration::from_secs(180)
+}
+
+// Only a start event that has not been acknowledged may be replayed on a fresh page.
+fn overlay_unresponsive(info: &ScreenCaptureInfo) -> bool {
+    !info.ready
+        && info
+            .awaiting_response_since
+            .is_some_and(|sent| sent.elapsed() >= Duration::from_secs(2))
+}
+
+fn remember_released_owner(released: &mut VecDeque<String>, owner_id: &str) {
     if !released.iter().any(|id| id == owner_id) {
         released.push_back(owner_id.to_string());
     }
@@ -223,6 +306,10 @@ fn retire_owner(state: &ScreenCaptureState, owner_id: &str) {
     while released.len() > 128 {
         released.pop_front();
     }
+}
+
+fn retire_owner(state: &ScreenCaptureState, owner_id: &str) {
+    remember_released_owner(&mut state.released_owners.lock().unwrap(), owner_id);
 }
 
 #[derive(Clone, Serialize)]
@@ -233,8 +320,8 @@ struct ScreenCaptureResult {
     value: Option<String>,
 }
 
-fn capture_label(session_id: &str) -> String {
-    format!("screen-capture-{session_id}")
+fn capture_label(owner_id: &str) -> String {
+    format!("screen-capture-{owner_id}")
 }
 
 // The native window stays hidden; only its renderer is resumed so startup/IPC can run.
@@ -274,11 +361,20 @@ async fn wake_capture_renderer(window: &tauri::WebviewWindow) -> Result<(), Stri
 }
 
 // Taking the session first makes late callbacks and repeated cleanup harmless.
+#[cfg(test)]
 fn take_session(state: &ScreenCaptureState, session_id: &str) -> Option<ScreenCaptureInfo> {
+    take_session_if(state, session_id, |_| true)
+}
+
+fn take_session_if(
+    state: &ScreenCaptureState,
+    session_id: &str,
+    condition: impl FnOnce(&ScreenCaptureInfo) -> bool,
+) -> Option<ScreenCaptureInfo> {
     let mut info = state.info.lock().unwrap();
     if info
         .as_ref()
-        .is_some_and(|info| info.session_id == session_id)
+        .is_some_and(|info| info.session_id == session_id && condition(info))
     {
         info.take()
     } else {
@@ -295,32 +391,55 @@ fn take_prepared(state: &ScreenCaptureState, owner_id: &str) -> Option<(String, 
     }
 }
 
+fn retire_preparation(state: &ScreenCaptureState, owner_id: &str) {
+    // Never allow this label to be reclaimed between clearing metadata and native destruction.
+    retire_owner(state, owner_id);
+    take_prepared(state, owner_id);
+}
+
 fn end_capture(
     app: &AppHandle,
     session_id: &str,
     outcome: String,
     value: Option<String>,
 ) -> Result<(), String> {
-    let Some(info) = take_session(&app.state::<Arc<ScreenCaptureState>>(), session_id) else {
+    end_capture_if(app, session_id, outcome, value, |_| true)
+}
+
+fn end_capture_if(
+    app: &AppHandle,
+    session_id: &str,
+    outcome: String,
+    value: Option<String>,
+    condition: impl FnOnce(&ScreenCaptureInfo) -> bool,
+) -> Result<(), String> {
+    let state = app.state::<Arc<ScreenCaptureState>>();
+    // Keep cleanup, foreground restoration and autofill protection ahead of the next start.
+    let _transition = state.transitions.lock().unwrap();
+    let Some(info) = take_session_if(&state, session_id, condition) else {
         return Ok(());
     };
-    if outcome == "error" {
-        take_prepared(&app.state::<Arc<ScreenCaptureState>>(), &info.owner_id);
+    let discard = matches!(outcome.as_str(), "error" | "retry");
+    if discard {
+        retire_preparation(&app.state::<Arc<ScreenCaptureState>>(), &info.owner_id);
     }
     let close_result = if let Some(window) = app.get_webview_window(&capture_label(&info.owner_id))
     {
         let _ = window.hide();
-        if outcome == "error" {
+        if discard {
             window.destroy().map_err(|error| error.to_string())
         } else {
             window
-                .emit("fallvault:screen-capture-clear", session_id)
+                .emit_to(window.label(), "fallvault:screen-capture-clear", session_id)
                 .map_err(|error| error.to_string())
         }
     } else {
         Ok(())
     };
-    restore_main_window(app);
+    // An unacknowledged start never hid the main window. Don't steal focus on retry.
+    if outcome != "retry" {
+        restore_main_window(app);
+    }
     *app.state::<Arc<AutofillState>>().busy.lock().unwrap() = false;
     app.emit_to(
         "main",
@@ -345,37 +464,52 @@ pub async fn prepare_screen_capture(app: AppHandle, owner_id: String) -> Result<
     {
         return Err("截图窗口标识无效".into());
     }
-    let claim = claim_preparation(&app.state::<Arc<ScreenCaptureState>>(), &owner_id)?;
-    match claim {
-        PreparationClaim::Reuse => return Ok(()),
-        PreparationClaim::Create(Some(previous)) => {
-            if let Some(window) = app.get_webview_window(&capture_label(&previous)) {
-                let _ = window.hide();
-                if let Err(error) = window.destroy() {
-                    take_prepared(&app.state::<Arc<ScreenCaptureState>>(), &owner_id);
-                    return Err(format!("清理旧截图窗口：{error}"));
-                }
+    let state = app.state::<Arc<ScreenCaptureState>>();
+    let PreparationClaim::Create(previous) = claim_preparation(&state, &owner_id)? else {
+        return Ok(());
+    };
+    let _preparing = PreparationGuard {
+        state: &state,
+        owner_id: &owner_id,
+    };
+    if let Some(previous) = previous {
+        if let Some(window) = app.get_webview_window(&capture_label(&previous)) {
+            let _ = window.hide();
+            if let Err(error) = window.destroy() {
+                retire_preparation(&app.state::<Arc<ScreenCaptureState>>(), &owner_id);
+                return Err(format!("清理旧截图窗口：{error}"));
             }
         }
-        PreparationClaim::Create(None) => {}
     }
-    let result = WebviewWindowBuilder::new(
-        &app,
-        capture_label(&owner_id),
-        WebviewUrl::App(format!("capture.html?ownerId={owner_id}").into()),
-    )
-    .title("FallVault Screen Capture")
-    .decorations(false)
-    .resizable(false)
-    .maximizable(false)
-    .minimizable(false)
-    .closable(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .visible(false)
-    .focused(false)
-    .build();
-    let state = app.state::<Arc<ScreenCaptureState>>();
+    if let Some(window) = app.get_webview_window(&capture_label(&owner_id)) {
+        retire_preparation(&state, &owner_id);
+        let _ = window.destroy();
+        return Err("发现旧截图窗口残留，请重试".into());
+    }
+    let build_app = app.clone();
+    let build_owner = owner_id.clone();
+    // Native creation may wait for the UI/WebView2; leave the IPC executor available for cleanup.
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        WebviewWindowBuilder::new(
+            &build_app,
+            capture_label(&build_owner),
+            WebviewUrl::App(format!("capture.html?ownerId={build_owner}").into()),
+        )
+        .title("FallVault Screen Capture")
+        .decorations(false)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .closable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .focused(false)
+        .build()
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
     match result {
         Ok(window) => {
             if !state
@@ -386,20 +520,17 @@ pub async fn prepare_screen_capture(app: AppHandle, owner_id: String) -> Result<
                 .is_some_and(|(id, _)| id == &owner_id)
             {
                 let _ = window.destroy();
-                return Ok(());
+                return Err("截图准备请求已过期".into());
             }
             if let Err(error) = wake_capture_renderer(&window).await {
-                take_prepared(&state, &owner_id);
+                retire_preparation(&state, &owner_id);
                 let _ = window.destroy();
                 return Err(format!("唤醒截图页面：{error}"));
             }
             Ok(())
         }
         Err(error) => {
-            let mut prepared = state.prepared.lock().unwrap();
-            if prepared.as_ref().is_some_and(|(id, _)| id == &owner_id) {
-                prepared.take();
-            }
+            retire_preparation(&state, &owner_id);
             Err(error.to_string())
         }
     }
@@ -431,9 +562,8 @@ pub async fn release_screen_capture(app: AppHandle, owner_id: String) -> Result<
     if let Some(session) = session {
         let _ = end_capture(&app, &session, "cancelled".into(), None);
     }
-    if take_prepared(&app.state::<Arc<ScreenCaptureState>>(), &owner_id).is_none() {
-        return Ok(());
-    }
+    take_prepared(&app.state::<Arc<ScreenCaptureState>>(), &owner_id);
+    // Failed preparation can clear metadata before the native window is actually destroyed.
     if let Some(window) = app.get_webview_window(&capture_label(&owner_id)) {
         window.destroy().map_err(|error| error.to_string())?;
     }
@@ -441,6 +571,9 @@ pub async fn release_screen_capture(app: AppHandle, owner_id: String) -> Result<
 }
 
 fn restore_main_window(app: &AppHandle) {
+    if app.state::<Arc<ScreenCaptureState>>().is_active() {
+        return;
+    }
     crate::background::wake_main(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -572,15 +705,6 @@ pub async fn open_screen_capture(
     {
         return Err("截图会话无效".into());
     }
-    let previous = capture_state
-        .info
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|info| info.session_id.clone());
-    if let Some(previous) = previous {
-        end_capture(&app, &previous, "cancelled".into(), None)?;
-    }
     let main_window = app
         .get_webview_window("main")
         .ok_or_else(|| "找不到主窗口".to_string())?;
@@ -593,134 +717,128 @@ pub async fn open_screen_capture(
     let size = *monitor.size();
 
     // 截图和框选期间屏蔽自动填充热键，避免用户拖动时误触发。
-    let state = autofill_state.inner().clone();
-    *state.busy.lock().unwrap() = true;
-    *capture_state.inner().info.lock().unwrap() = Some(ScreenCaptureInfo {
-        session_id: session_id.clone(),
-        owner_id: owner_id.clone(),
-        ready: false,
-        stage: "加载截图页面",
-        is_en,
-        x: position.x,
-        y: position.y,
-        width: size.width,
-        height: size.height,
-    });
+    begin_capture(
+        &capture_state,
+        &autofill_state,
+        ScreenCaptureInfo {
+            session_id: session_id.clone(),
+            owner_id: owner_id.clone(),
+            ready: false,
+            awaiting_response_since: None,
+            stage: "加载截图页面",
+            is_en,
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        },
+    )?;
 
     let watchdog_app = app.clone();
     let watchdog_id = session_id.clone();
-    thread::spawn(move || {
-        for tick in 0..1800 {
-            thread::sleep(Duration::from_millis(100));
-            let expired_stage = {
-                let state = watchdog_app.state::<Arc<ScreenCaptureState>>();
-                let info = state.info.lock().unwrap();
-                let Some(info) = info.as_ref().filter(|info| info.session_id == watchdog_id) else {
-                    return;
-                };
-                if (!info.ready && tick >= 119) || tick == 1799 {
-                    Some(info.stage)
-                } else {
-                    None
-                }
-            };
-            if let Some(stage) = expired_stage {
-                let _ = end_capture(
-                    &watchdog_app,
-                    &watchdog_id,
-                    "error".into(),
-                    Some(format!("截图超时：{stage}，已清理截图窗口")),
-                );
+    let started = Instant::now();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(100));
+        let (unresponsive, stage) = {
+            let state = watchdog_app.state::<Arc<ScreenCaptureState>>();
+            let info = state.info.lock().unwrap();
+            let Some(info) = info.as_ref().filter(|info| info.session_id == watchdog_id) else {
                 return;
+            };
+            let unresponsive = overlay_unresponsive(info);
+            if !unresponsive && !capture_expired(info, started.elapsed()) {
+                continue;
             }
-        }
+            (unresponsive, info.stage)
+        };
+        // Recheck under the session lock: the page may have answered since the first check.
+        let _ = end_capture_if(
+            &watchdog_app,
+            &watchdog_id,
+            if unresponsive { "retry" } else { "error" }.into(),
+            Some(format!("截图超时：{stage}，已清理截图窗口")),
+            |info| {
+                if unresponsive {
+                    overlay_unresponsive(info)
+                } else {
+                    capture_expired(info, started.elapsed())
+                }
+            },
+        );
     });
 
-    if let Err(error) = prepare_screen_capture(app.clone(), owner_id.clone()).await {
-        let _ = end_capture(
-            &app,
-            &session_id,
-            "error".into(),
-            Some(format!("准备截图窗口：{error}")),
-        );
-        return Err(error);
-    }
-    // Warm windows may have become inactive since loading; wake before waiting for JS.
-    let wake_result = match app.get_webview_window(&capture_label(&owner_id)) {
-        Some(window) => wake_capture_renderer(&window).await,
-        // A concurrent prewarm may still be building it; that builder wakes it on completion.
-        None => Ok(()),
-    };
-    if let Err(error) = wake_result {
-        let _ = end_capture(
-            &app,
-            &session_id,
-            "error".into(),
-            Some(format!("唤醒截图页面：{error}")),
-        );
-        return Err(error);
-    }
-    let wait_app = app.clone();
-    let wait_owner = owner_id.clone();
-    let loaded = tauri::async_runtime::spawn_blocking(move || {
-        for _ in 0..1200 {
-            let state = wait_app.state::<Arc<ScreenCaptureState>>();
-            match state.prepared.lock().unwrap().as_ref() {
-                Some((id, true)) if id == &wait_owner => return true,
-                Some((id, _)) if id == &wait_owner => {}
-                _ => return false,
+    let result = async {
+        prepare_screen_capture(app.clone(), owner_id.clone())
+            .await
+            .map_err(|error| format!("准备截图窗口：{error}"))?;
+        // Warm windows may have become inactive since loading; wake before waiting for JS.
+        let wake_result = match app.get_webview_window(&capture_label(&owner_id)) {
+            Some(window) => wake_capture_renderer(&window).await,
+            // A concurrent prewarm may still be building it; that builder wakes it on completion.
+            None => Ok(()),
+        };
+        wake_result.map_err(|error| format!("唤醒截图页面：{error}"))?;
+        let wait_app = app.clone();
+        let wait_owner = owner_id.clone();
+        let loaded = tauri::async_runtime::spawn_blocking(move || {
+            for _ in 0..1200 {
+                let state = wait_app.state::<Arc<ScreenCaptureState>>();
+                match state.prepared.lock().unwrap().as_ref() {
+                    Some((id, true)) if id == &wait_owner => {
+                        // The page can announce readiness before its builder has finished waking it.
+                        if !state.preparing.lock().unwrap().contains(id) {
+                            return true;
+                        }
+                    }
+                    Some((id, _)) if id == &wait_owner => {}
+                    _ => return false,
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(10));
-        }
-        false
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    if !loaded {
-        let _ = end_capture(
-            &app,
-            &session_id,
-            "error".into(),
-            Some("截图页面未能完成加载".into()),
-        );
-        return Err("截图窗口准备超时".into());
-    }
-    let capture_window = app
-        .get_webview_window(&capture_label(&owner_id))
-        .ok_or("找不到截图窗口")?;
-
-    {
-        let mut info = capture_state.info.lock().unwrap();
-        let info = info
-            .as_mut()
-            .filter(|info| info.session_id == session_id)
-            .ok_or("截图准备超时")?;
-        info.stage = "等待截图页面响应";
-    }
-    if let Err(error) = capture_window.set_position(position) {
-        let _ = end_capture(
-            &app,
-            &session_id,
-            "error".into(),
-            Some(format!("定位截图窗口：{error}")),
-        );
-        return Err(error.to_string());
-    }
-    if let Err(error) = capture_window.set_size(size) {
-        let _ = end_capture(
-            &app,
-            &session_id,
-            "error".into(),
-            Some(format!("调整截图窗口：{error}")),
-        );
-        return Err(error.to_string());
-    }
-
-    capture_window
-        .emit("fallvault:screen-capture-start", &session_id)
+            false
+        })
+        .await
         .map_err(|error| error.to_string())?;
+        if !loaded {
+            return Err("截图页面未能完成加载".to_string());
+        }
+        with_current_capture(&capture_state, &session_id, |_| {
+            let capture_window = app
+                .get_webview_window(&capture_label(&owner_id))
+                .ok_or("找不到截图窗口")?;
 
-    Ok(())
+            if let Err(error) = capture_window.set_position(position) {
+                return Err(format!("定位截图窗口：{error}"));
+            }
+            if let Err(error) = capture_window.set_size(size) {
+                return Err(format!("调整截图窗口：{error}"));
+            }
+            {
+                let mut info = capture_state.info.lock().unwrap();
+                let info = info
+                    .as_mut()
+                    .filter(|info| info.session_id == session_id)
+                    .ok_or("截图准备超时")?;
+                info.stage = "等待截图页面响应";
+                info.awaiting_response_since = Some(Instant::now());
+            }
+
+            capture_window
+                .emit_to(
+                    capture_window.label(),
+                    "fallvault:screen-capture-start",
+                    &session_id,
+                )
+                .map_err(|error| error.to_string())?;
+
+            Ok(())
+        })
+    }
+    .await;
+    if let Err(error) = &result {
+        let _ = end_capture(&app, &session_id, "error".into(), Some(error.clone()));
+    }
+    result
 }
 
 #[tauri::command]
@@ -733,6 +851,7 @@ pub fn get_screen_capture_info(
         .as_mut()
         .filter(|info| info.session_id == session_id)
         .ok_or("找不到截图会话")?;
+    info.awaiting_response_since = None;
     info.stage = "等待抓取屏幕";
     Ok(info.clone())
 }
@@ -790,54 +909,40 @@ pub async fn capture_screen_region(
 
 #[tauri::command]
 pub async fn show_screen_capture(app: AppHandle, session_id: String) -> Result<(), String> {
-    {
-        let state = app.state::<Arc<ScreenCaptureState>>();
-        let mut info = state.info.lock().unwrap();
-        let info = info
-            .as_mut()
-            .filter(|info| info.session_id == session_id)
-            .ok_or("截图会话已结束")?;
+    let state = app.state::<Arc<ScreenCaptureState>>();
+    with_current_capture(&state, &session_id, |info| {
         if info.ready {
             return Ok(());
         }
-    }
-    let owner_id = app
-        .state::<Arc<ScreenCaptureState>>()
-        .info
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|info| info.session_id == session_id)
-        .map(|info| info.owner_id.clone())
-        .ok_or("截图会话已结束")?;
-    let window = app
-        .get_webview_window(&capture_label(&owner_id))
-        .ok_or_else(|| "找不到截图窗口".to_string())?;
+        let window = app
+            .get_webview_window(&capture_label(&info.owner_id))
+            .ok_or_else(|| "找不到截图窗口".to_string())?;
 
-    window.show().map_err(|error| error.to_string())?;
-    let _ = window.set_focus();
-    if let Some(info) = app
-        .state::<Arc<ScreenCaptureState>>()
-        .info
-        .lock()
-        .unwrap()
-        .as_mut()
-        .filter(|info| info.session_id == session_id)
-    {
-        info.ready = true;
-        info.stage = "框选二维码";
-    }
-    app.emit_to(
-        "main",
-        CAPTURE_RESULT_EVENT,
-        ScreenCaptureResult {
-            session_id,
-            outcome: "ready".into(),
-            value: None,
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(())
+        window.show().map_err(|error| error.to_string())?;
+        let _ = window.set_focus();
+        if let Some(info) = app
+            .state::<Arc<ScreenCaptureState>>()
+            .info
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|info| info.session_id == session_id)
+        {
+            info.ready = true;
+            info.stage = "框选二维码";
+        }
+        app.emit_to(
+            "main",
+            CAPTURE_RESULT_EVENT,
+            ScreenCaptureResult {
+                session_id: session_id.clone(),
+                outcome: "ready".into(),
+                value: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -854,21 +959,236 @@ pub async fn finish_screen_capture(
 mod tests {
     use super::*;
 
-    #[test]
-    fn active_capture_replaces_orphaned_preparation_and_rejects_late_old_requests() {
-        let state = ScreenCaptureState::default();
-        *state.prepared.lock().unwrap() = Some(("orphan".into(), false));
-        *state.info.lock().unwrap() = Some(ScreenCaptureInfo {
-            session_id: "current-session".into(),
-            owner_id: "current-owner".into(),
+    fn session(session_id: &str, owner_id: &str) -> ScreenCaptureInfo {
+        ScreenCaptureInfo {
+            session_id: session_id.into(),
+            owner_id: owner_id.into(),
             ready: false,
+            awaiting_response_since: None,
             stage: "加载截图页面",
             is_en: false,
             x: 0,
             y: 0,
             width: 100,
             height: 100,
+        }
+    }
+
+    #[test]
+    fn delayed_open_from_retired_form_cannot_cancel_or_unlock_a_new_capture() {
+        let state = ScreenCaptureState::default();
+        let autofill = AutofillState::new();
+        retire_owner(&state, "closed-form");
+        assert!(begin_capture(&state, &autofill, session("late", "closed-form")).is_err());
+        assert!(!*autofill.busy.lock().unwrap());
+        begin_capture(&state, &autofill, session("current", "live-form")).unwrap();
+        assert!(begin_capture(&state, &autofill, session("late", "closed-form")).is_err());
+        assert!(begin_capture(&state, &autofill, session("parallel", "live-form")).is_err());
+        assert_eq!(
+            state.info.lock().unwrap().as_ref().unwrap().session_id,
+            "current"
+        );
+        assert!(*autofill.busy.lock().unwrap());
+    }
+
+    #[test]
+    fn concurrent_opens_admit_only_one_session() {
+        let state = Arc::new(ScreenCaptureState::default());
+        let autofill = Arc::new(AutofillState::new());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let (state, autofill, barrier) = (state.clone(), autofill.clone(), barrier.clone());
+                thread::spawn(move || {
+                    barrier.wait();
+                    begin_capture(&state, &autofill, session(&index.to_string(), "form")).is_ok()
+                })
+            })
+            .collect();
+        assert_eq!(
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|success| *success)
+                .count(),
+            1
+        );
+        assert!(*autofill.busy.lock().unwrap());
+    }
+
+    #[test]
+    fn capture_cannot_take_over_autofill_busy_protection() {
+        let state = ScreenCaptureState::default();
+        let autofill = AutofillState::new();
+        *autofill.busy.lock().unwrap() = true;
+        assert!(begin_capture(&state, &autofill, session("capture", "form")).is_err());
+        assert!(state.info.lock().unwrap().is_none());
+        assert!(*autofill.busy.lock().unwrap());
+        *autofill.busy.lock().unwrap() = false;
+        begin_capture(&state, &autofill, session("capture", "form")).unwrap();
+        assert!(*autofill.busy.lock().unwrap());
+    }
+
+    #[test]
+    fn new_start_waits_for_cleanup_to_finish_its_autofill_side_effects() {
+        let state = Arc::new(ScreenCaptureState::default());
+        let autofill = Arc::new(AutofillState::new());
+        begin_capture(&state, &autofill, session("old", "form")).unwrap();
+        let cleanup = state.transitions.lock().unwrap();
+        take_session(&state, "old").unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (next_state, next_autofill) = (state.clone(), autofill.clone());
+        let next = thread::spawn(move || {
+            started.send(()).unwrap();
+            begin_capture(&next_state, &next_autofill, session("new", "form")).unwrap();
         });
+        waiting.recv().unwrap();
+        *autofill.busy.lock().unwrap() = false;
+        drop(cleanup);
+        next.join().unwrap();
+        assert!(*autofill.busy.lock().unwrap());
+        assert_eq!(
+            state.info.lock().unwrap().as_ref().unwrap().session_id,
+            "new"
+        );
+        assert!(
+            with_current_capture::<()>(&state, "old", |_| panic!("stale show/start executed"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn retry_only_before_the_overlay_acknowledges_start() {
+        let state = ScreenCaptureState::default();
+        let mut info = session("capture", "form");
+        assert!(!overlay_unresponsive(&info));
+        info.awaiting_response_since = Some(Instant::now());
+        assert!(!overlay_unresponsive(&info));
+        info.awaiting_response_since = Some(Instant::now() - Duration::from_secs(3));
+        assert!(overlay_unresponsive(&info));
+        *state.info.lock().unwrap() = Some(info);
+        state
+            .info
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .awaiting_response_since = None;
+        assert!(take_session_if(&state, "capture", overlay_unresponsive).is_none());
+        assert!(state.is_active());
+    }
+
+    #[test]
+    fn delayed_preparation_timeout_cannot_close_a_page_that_became_ready() {
+        let state = ScreenCaptureState::default();
+        *state.info.lock().unwrap() = Some(session("capture", "form"));
+        let preparation_elapsed = Duration::from_secs(12);
+        assert!(capture_expired(
+            state.info.lock().unwrap().as_ref().unwrap(),
+            preparation_elapsed
+        ));
+        state.info.lock().unwrap().as_mut().unwrap().ready = true;
+        assert!(take_session_if(&state, "capture", |info| capture_expired(
+            info,
+            preparation_elapsed
+        ))
+        .is_none());
+        assert!(
+            take_session_if(&state, "capture", |info| capture_expired(
+                info,
+                Duration::from_secs(3_600)
+            ))
+            .unwrap()
+            .ready
+        );
+    }
+
+    #[test]
+    fn pending_builder_remains_exclusive_after_old_retirement_tokens_are_evicted() {
+        let state = ScreenCaptureState::default();
+        claim_preparation(&state, "slow-builder").unwrap();
+        let guard = PreparationGuard {
+            state: &state,
+            owner_id: "slow-builder",
+        };
+        for index in 0..160 {
+            let owner_id = format!("foreground-{index}");
+            *state.info.lock().unwrap() = Some(session("active", &owner_id));
+            claim_preparation(&state, &owner_id).unwrap();
+            take_session(&state, "active").unwrap();
+            drop(PreparationGuard {
+                state: &state,
+                owner_id: &owner_id,
+            });
+        }
+        assert!(!state
+            .released_owners
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|owner| owner == "slow-builder"));
+        assert!(claim_preparation(&state, "slow-builder").is_err());
+        assert_eq!(
+            claim_preparation(&state, "foreground-159").unwrap(),
+            PreparationClaim::Reuse
+        );
+        drop(guard);
+        assert!(state.preparing.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn displaced_warm_owner_cannot_create_a_second_window_while_teardown_is_pending() {
+        let state = ScreenCaptureState::default();
+        assert_eq!(
+            claim_preparation(&state, "first").unwrap(),
+            PreparationClaim::Create(None)
+        );
+        assert_eq!(
+            claim_preparation(&state, "late-idle").unwrap(),
+            PreparationClaim::SkipIdle
+        );
+        assert_eq!(
+            claim_preparation(&state, "first").unwrap(),
+            PreparationClaim::Reuse
+        );
+        *state.info.lock().unwrap() = Some(session("active", "second"));
+        assert_eq!(
+            claim_preparation(&state, "second").unwrap(),
+            PreparationClaim::Create(Some("first".into()))
+        );
+        take_session(&state, "active").unwrap();
+        // The first native window may still exist while its queued destroy is pending.
+        assert!(claim_preparation(&state, "first").is_err());
+        assert_eq!(
+            claim_preparation(&state, "second").unwrap(),
+            PreparationClaim::Reuse
+        );
+        assert!(take_prepared(&state, "first").is_none());
+    }
+
+    #[test]
+    fn failed_preparation_cannot_reuse_its_label_before_native_cleanup_finishes() {
+        let state = ScreenCaptureState::default();
+        claim_preparation(&state, "failed").unwrap();
+        retire_preparation(&state, "failed");
+        assert!(state.prepared.lock().unwrap().is_none());
+        assert!(claim_preparation(&state, "failed").is_err());
+        assert_eq!(
+            claim_preparation(&state, "retry").unwrap(),
+            PreparationClaim::Create(None)
+        );
+        retire_preparation(&state, "failed");
+        assert_eq!(
+            claim_preparation(&state, "retry").unwrap(),
+            PreparationClaim::Reuse
+        );
+    }
+
+    #[test]
+    fn active_capture_replaces_orphaned_preparation_and_rejects_late_old_requests() {
+        let state = ScreenCaptureState::default();
+        *state.prepared.lock().unwrap() = Some(("orphan".into(), false));
+        *state.info.lock().unwrap() = Some(session("current-session", "current-owner"));
         assert_eq!(
             claim_preparation(&state, "current-owner").unwrap(),
             PreparationClaim::Create(Some("orphan".into()))
@@ -942,17 +1262,7 @@ mod tests {
     #[test]
     fn stale_finish_cannot_clear_a_new_capture_and_cleanup_is_repeatable() {
         let state = ScreenCaptureState::default();
-        *state.info.lock().unwrap() = Some(ScreenCaptureInfo {
-            session_id: "new".into(),
-            owner_id: "owner".into(),
-            ready: false,
-            stage: "加载截图页面",
-            is_en: false,
-            x: 0,
-            y: 0,
-            width: 100,
-            height: 100,
-        });
+        *state.info.lock().unwrap() = Some(session("new", "owner"));
         assert!(take_session(&state, "old").is_none());
         assert!(take_session(&state, "new").is_some());
         assert!(take_session(&state, "new").is_none());

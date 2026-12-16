@@ -24,7 +24,7 @@ type BusyMode = 'screen' | 'upload' | null;
 
 interface ScreenCaptureResult {
   sessionId: string;
-  outcome: 'ready' | 'decoded' | 'empty' | 'cancelled' | 'error';
+  outcome: 'ready' | 'decoded' | 'empty' | 'cancelled' | 'error' | 'retry';
   value?: string | null;
 }
 
@@ -49,6 +49,18 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
   const captureSessionRef = useRef<string | null>(null);
   const captureOwnerRef = useRef<string>('');
 
+  const prepareCaptureOwner = async (ownerId: string) => {
+    try {
+      await invoke('prepare_screen_capture', { ownerId });
+    } catch (error) {
+      console.warn('Capture preparation failed:', error);
+      if (captureOwnerRef.current === ownerId && !captureSessionRef.current) {
+        captureOwnerRef.current = '';
+        await invoke('release_screen_capture', { ownerId }).catch(console.error);
+      }
+    }
+  };
+
   useEffect(() => {
     if (shareOnly) return;
     const releaseOwner = () => {
@@ -61,7 +73,7 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
           || captureSessionRef.current || captureOwnerRef.current) return;
       const ownerId = crypto.randomUUID();
       captureOwnerRef.current = ownerId;
-      void invoke('prepare_screen_capture', { ownerId }).catch((error) => console.warn('Capture preparation failed:', error));
+      void prepareCaptureOwner(ownerId);
     };
     const releaseBackground = () => {
       // Hiding the main window is part of capture; never tear down that active session.
@@ -179,7 +191,8 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
     }
   };
 
-  const handleScreenCapture = async () => {
+  const handleScreenCapture = () => startScreenCapture(true);
+  const startScreenCapture = async (canRetry: boolean): Promise<void> => {
     if (busy || captureSessionRef.current) return;
     if (!captureOwnerRef.current) captureOwnerRef.current = crypto.randomUUID();
     const sessionId = crypto.randomUUID();
@@ -194,7 +207,7 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
         .catch(console.error)
         .then(() => {
           if (captureOwnerRef.current === ownerId) {
-            return invoke('prepare_screen_capture', { ownerId });
+            return prepareCaptureOwner(ownerId);
           }
         }).catch(console.error);
     };
@@ -237,12 +250,21 @@ export function TotpQrTools({ isEn, onDetected, shareValue, shareLabel, shareOnl
               null,
               isEn ? 'No QR code found in the selected area' : '框选区域中未识别到二维码',
             );
+          } else if (payload.outcome === 'retry') {
+            // Native cleanup has retired this window before sending the retry request.
+            captureOwnerRef.current = '';
+            if (canRetry && document.visibilityState === 'visible' && document.hasFocus()) {
+              void startScreenCapture(false);
+            } else {
+              addToast(isEn ? 'Capture window did not respond. Please try again.' : '截图窗口未响应，请重试', 'error');
+            }
           } else if (payload.outcome === 'error') {
             replaceFailedWindow();
             const reason = payload.value?.slice(0, 300) || (isEn ? 'Unknown error' : '未返回具体原因');
             addToast(`${isEn ? 'Region capture failed' : '截图失败'}：${reason}`, 'error');
           }
         },
+        { target: 'main' },
       );
       if (captureSessionRef.current !== sessionId) {
         unlisten();

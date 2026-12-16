@@ -31,6 +31,7 @@ export function ScreenCaptureOverlay() {
   useEffect(() => {
     let disposed = false;
     const cleanup: Array<() => void> = [];
+    const target = `screen-capture-${ownerId}`;
     const readiness = keepCaptureWindowReady(navigator.locks, ownerId);
     // This is only an extra freeze exemption; it must not gate listener registration.
     void readiness.ready.catch((error) => console.warn('Capture readiness lock unavailable:', error));
@@ -39,10 +40,10 @@ export function ScreenCaptureOverlay() {
         if (disposed) return;
         cleanup.push(await listen<string>('fallvault:screen-capture-start', ({ payload }) => {
           if (!disposed) setSessionId(payload);
-        }));
+        }, { target }));
         cleanup.push(await listen<string>('fallvault:screen-capture-clear', ({ payload }) => {
           if (!disposed) setSessionId((current) => current === payload ? null : current);
-        }));
+        }, { target }));
         if (!disposed) await invoke('screen_capture_loaded', { ownerId });
       } catch (error) {
         if (!disposed) console.error('Unable to prepare capture overlay:', error);
@@ -104,8 +105,8 @@ function CaptureSession({ sessionId }: { sessionId: string }) {
       let stage = '读取截图会话';
       try {
         const info = await invoke<ScreenCaptureInfo>('get_screen_capture_info', { sessionId });
+        if (disposed || finishingRef.current) return;
         if (!info.width || !info.height) throw new Error('invalid screen capture dimensions');
-        if (disposed) return;
         setCaptureInfo(info);
 
         stage = '淡出并抓取屏幕';
@@ -118,6 +119,7 @@ function CaptureSession({ sessionId }: { sessionId: string }) {
             : Array.isArray(response)
               ? new Uint8Array(response)
               : null;
+        if (disposed || finishingRef.current) return;
         if (!bytes || bytes.byteLength < 54 || bytes[0] !== 66 || bytes[1] !== 77) {
           throw new Error('invalid in-memory screenshot');
         }
@@ -133,7 +135,7 @@ function CaptureSession({ sessionId }: { sessionId: string }) {
         bitmap = await createImageBitmap(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'image/bmp' }));
         bytes.fill(0);
         bytes = null;
-        if (disposed) return;
+        if (disposed || finishingRef.current) return;
         stage = '绘制截图';
         const canvas = captureCanvasRef.current;
         if (!canvas) throw new Error('capture canvas unavailable');

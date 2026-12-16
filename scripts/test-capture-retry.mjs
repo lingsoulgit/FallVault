@@ -12,6 +12,7 @@ const effects = [];
 const listeners = new Set();
 const calls = [];
 const toasts = [];
+const warnings = [];
 const window = new EventTarget();
 const document = new EventTarget();
 let focused = true;
@@ -19,9 +20,14 @@ document.visibilityState = 'visible';
 document.hasFocus = () => focused;
 let cursor = 0;
 let delayRelease = false;
+let rejectNextPreparation = false;
 const pendingReleases = [];
 const invoke = async (command, args) => {
   calls.push({ command, args });
+  if (command === 'prepare_screen_capture' && rejectNextPreparation) {
+    rejectNextPreparation = false;
+    throw new Error('synthetic preparation failure');
+  }
   if (command === 'release_screen_capture' && delayRelease) {
     await new Promise((resolve) => { pendingReleases.push(resolve); });
   }
@@ -44,13 +50,18 @@ const compiled = ts.transpileModule(source, {
 }).outputText;
 const exports = {};
 vm.runInNewContext(compiled, {
-  exports, crypto: { randomUUID }, console, setTimeout, clearTimeout, window, document,
+  exports, crypto: { randomUUID }, console: { ...console, warn: (...args) => warnings.push(args) },
+  setTimeout, clearTimeout, window, document,
   require(name) {
     if (name === 'react') return react;
     if (name === 'react/jsx-runtime') return require(name);
     if (name === '@tauri-apps/api/core') return { invoke };
     if (name === '@tauri-apps/api/event') return {
-      listen: async (_event, callback) => { listeners.add(callback); return () => listeners.delete(callback); },
+      listen: async (_event, callback, options) => {
+        assert.equal(options?.target, 'main');
+        listeners.add(callback);
+        return () => listeners.delete(callback);
+      },
     };
     if (name.endsWith('/toastStore')) return { useToastStore: () => ({ addToast: (...args) => toasts.push(args) }) };
     return new Proxy({}, { get: (_target, key) => key === '__esModule' ? true : String(key) });
@@ -116,6 +127,71 @@ await click();
 const resumed = opens().at(-1).args;
 assert.notEqual(resumed.ownerId, retry.ownerId, 'foreground restore must prepare a fresh, unfrozen window');
 emit({ sessionId: resumed.sessionId, outcome: 'decoded', value: 'synthetic-test-key' });
+
+focused = false;
+window.dispatchEvent(new Event('blur'));
+rejectNextPreparation = true;
+focused = true;
+window.dispatchEvent(new Event('focus'));
+const failedOwner = calls.filter(({ command }) => command === 'prepare_screen_capture').at(-1).args.ownerId;
+await flush();
+assert.ok(warnings.some((args) => String(args[1]).includes('synthetic preparation failure')));
+assert.ok(calls.some(({ command, args }) => command === 'release_screen_capture' && args.ownerId === failedOwner),
+  'a rejected prewarm must clean up its native window even if preparation metadata is gone');
+await click();
+const afterPreparationFailure = opens().at(-1).args;
+assert.notEqual(afterPreparationFailure.ownerId, failedOwner, 'a rejected prewarm must not leave the button using a stale label');
+emit({ sessionId: afterPreparationFailure.sessionId, outcome: 'decoded', value: 'synthetic-test-key' });
+
+// A renderer can stop responding even after it announced readiness.
+await click();
+const stalled = opens().at(-1).args;
+const beforeRecovery = opens().length;
+emit({ sessionId: stalled.sessionId, outcome: 'retry' });
+await flush();
+const recovered = opens().at(-1).args;
+assert.equal(opens().length, beforeRecovery + 1);
+assert.notEqual(recovered.ownerId, stalled.ownerId);
+assert.notEqual(recovered.sessionId, stalled.sessionId);
+emit({ sessionId: stalled.sessionId, outcome: 'retry' });
+emit({ sessionId: recovered.sessionId, outcome: 'retry' });
+await flush();
+assert.equal(opens().length, beforeRecovery + 1, 'retry only once for each user click');
+assert.equal(listeners.size, 0);
+assert.match(toasts.at(-1)[0], /未响应/);
+
+await click();
+const lostFocus = opens().at(-1).args;
+const beforeBlur = opens().length;
+focused = false;
+window.dispatchEvent(new Event('blur'));
+emit({ sessionId: lostFocus.sessionId, outcome: 'retry' });
+await flush();
+assert.equal(opens().length, beforeBlur, 'never auto-start a new capture in the background');
+focused = true;
+window.dispatchEvent(new Event('focus'));
+
+// Keep native releases pending through repeated foreground changes, then deliver them late.
+delayRelease = true;
+const rotatedOwners = new Set();
+for (let index = 0; index < 160; index++) {
+  focused = false;
+  window.dispatchEvent(new Event('blur'));
+  focused = true;
+  window.dispatchEvent(new Event('focus'));
+  await click();
+  const current = opens().at(-1).args;
+  assert.ok(!rotatedOwners.has(current.ownerId), 'foreground cycles must never recycle a label');
+  rotatedOwners.add(current.ownerId);
+  emit({ sessionId: first.sessionId, outcome: 'error', value: 'delayed old result' });
+  const opensBeforeSecondClick = opens().length;
+  await click();
+  assert.equal(opens().length, opensBeforeSecondClick, 'an old result must not unlock the active capture');
+  emit({ sessionId: current.sessionId, outcome: 'decoded', value: 'synthetic-test-key' });
+}
+delayRelease = false;
+pendingReleases.splice(0).forEach((resolve) => resolve());
+await flush();
 
 await click();
 const last = opens().at(-1).args;
