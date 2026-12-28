@@ -125,6 +125,7 @@ export async function restoreSnapshot(password: string, text: string, root: stri
   const tables = data.tables;
   // Upgrade older snapshots before staging, keeping remote sources intact.
   for (const entry of tables.entries) {
+    entry.browser_sites ??= '[]';
     if (data.version === '3' && (typeof entry.domain !== 'string' || typeof entry.icon_file !== 'string')) throw new Error('快照缺少图标来源或文件字段');
     entry.domain = getWebsiteDomain(entry.website || '');
     if (entry.icon_file === undefined) {

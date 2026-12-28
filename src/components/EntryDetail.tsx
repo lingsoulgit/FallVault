@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Lock, Star, ExternalLink, Copy, Eye, EyeOff, Edit2, Trash2, Paperclip, X, Wand2, Folder } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
+import { Lock, Star, ExternalLink, Copy, Eye, EyeOff, Edit2, Trash2, Paperclip, X, Wand2, Folder, ChevronDown, Check } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { getEntryTags, moveEntryToTrash } from '@/lib/db';
@@ -9,6 +9,7 @@ import { getEntryIconUrl } from '@/lib/entryIcon';
 import { getShareableOtpAuthUri, getTotpPeriod, getTotpWithRemaining } from '@/lib/totp';
 import type { Entry } from '@/types';
 import { setFillTarget } from '@/lib/autofill';
+import { readSites } from '@/lib/browserSites';
 import { openExternalWebsite } from '@/lib/openExternal';
 import { TotpQrTools } from '@/components/TotpQrTools';
 import { startWindowDragFromBackdrop } from '@/lib/windowDrag';
@@ -71,12 +72,17 @@ export function EntryDetail() {
   const customIconUrl = getEntryIconUrl(entry.icon, entry.website, entry.icon_file, entry.icon_revision);
 
   const handleCopy = async (text: string, field: string) => {
-    await writeText(text);
+    try {
+      await writeText(text);
+    } catch {
+      addToast(isEn ? 'Unable to copy' : '复制失败', 'error');
+      return;
+    }
     setCopied(field);
     addToast(
       field === 'password' ? (isEn ? 'Password copied' : '密码已复制')
         : field === 'totp' ? (isEn ? 'Code copied' : '验证码已复制')
-          : field === 'website' ? (isEn ? 'Website copied' : '网站已复制')
+          : (field === 'website' || field.startsWith('website:')) ? (isEn ? 'Website copied' : '网站已复制')
           : (isEn ? 'Username copied' : '账号已复制'), 'success');
     if (field === 'username' || field === 'password') {
       setFillTarget({ username: entry.username || '', password: entry.password || '' });
@@ -133,6 +139,7 @@ export function EntryDetail() {
         entry: {
           title: entry.title,
           website: entry.website,
+          browser_sites: entry.browser_sites,
           icon: entry.icon || '',
           icon_file: entry.icon_file || '',
           domain: entry.domain || '',
@@ -157,9 +164,9 @@ export function EntryDetail() {
     addToast(isEn ? 'Fill target set — press the hotkey in your browser' : '已设为待填：去浏览器按热键即可填充', 'success');
   };
 
-  const handleOpenWebsite = async () => {
+  const handleOpenWebsite = async (website: string) => {
     try {
-      await openExternalWebsite(entry.website);
+      await openExternalWebsite(website);
     } catch {
       addToast(isEn ? 'Unable to open website' : '无法打开网站链接', 'error');
     }
@@ -203,7 +210,7 @@ export function EntryDetail() {
               <div className="group mt-1 flex min-w-0 items-center gap-1">
                 <button
                   type="button"
-                  onClick={handleOpenWebsite}
+                  onClick={() => handleOpenWebsite(entry.website)}
                   className="flex min-w-0 items-center gap-1 text-[12px] font-medium text-[var(--moon-dim)] transition-colors hover:text-[var(--mint)]"
                   title={isEn ? 'Open website in browser' : '在浏览器中打开网站'}
                 >
@@ -227,6 +234,9 @@ export function EntryDetail() {
             <Star size={20} fill={entry.is_favorite ? 'currentColor' : 'none'} />
           </button>
         </div>
+
+        <LinkedSites key={entry.id} raw={entry.browser_sites} isEn={isEn}
+          copied={copied} onCopy={handleCopy} onOpen={handleOpenWebsite} />
 
         {/* 主字段 */}
         <div className="mt-5 space-y-3">
@@ -358,6 +368,72 @@ export function EntryDetail() {
         </div>
       </div>
     </div>
+  );
+}
+
+function LinkedSites({ raw, isEn, copied, onCopy, onOpen }: {
+  raw?: string;
+  isEn: boolean;
+  copied: string | null;
+  onCopy: (text: string, field: string) => void;
+  onOpen: (website: string) => void;
+}) {
+  const groups = useMemo(() => {
+    try {
+      const sites = readSites(raw);
+      return {
+        links: sites.filter(site => site.startsWith('https://')),
+        rules: sites.filter(site => !site.startsWith('https://')),
+      };
+    } catch {
+      return null;
+    }
+  }, [raw]);
+
+  if (!groups) return <p className="mt-3 text-xs text-red-300">{isEn ? 'Unable to read linked sites and rules' : '无法读取关联网址与规则'}</p>;
+  const { links, rules } = groups;
+  if (!links.length && !rules.length) return null;
+
+  return (
+    <details className="group mt-3 rounded-xl border border-[var(--glass-border)] bg-black/10 text-[var(--moon)]">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs font-medium hover:text-[var(--mint)] [&::-webkit-details-marker]:hidden">
+        {links.length > 0 && <span>{isEn ? 'Linked sites' : '关联网址'} <b className="text-[var(--mint)]">{links.length}</b></span>}
+        {links.length > 0 && rules.length > 0 && <span aria-hidden="true" className="opacity-70">·</span>}
+        {rules.length > 0 && <span>{isEn ? 'Matching rules' : '匹配规则'} <b className="text-[var(--mint)]">{rules.length}</b></span>}
+        <ChevronDown size={15} className="ml-auto opacity-80 transition-transform group-open:rotate-180" />
+      </summary>
+      <div className="max-h-48 overflow-y-auto px-3 pb-2 text-[13px]">
+        {links.length > 0 && (
+          <ul aria-label={isEn ? 'Linked sites' : '关联网址'}>
+            {links.map(url => {
+              const field = `website:${url}`;
+              return (
+                <li key={url} className="flex items-center gap-2 py-0.5">
+                  <button type="button" onClick={() => onOpen(url)} title={isEn ? 'Open in browser' : '在浏览器中打开'}
+                    className="flex min-w-0 items-center gap-1.5 text-left hover:text-[var(--mint)]">
+                    <bdi dir="ltr" className="break-all">{url}</bdi>
+                    <ExternalLink size={11} className="shrink-0 opacity-75" />
+                  </button>
+                  <button type="button" onClick={() => onCopy(url, field)} title={isEn ? 'Copy website' : '复制网站'}
+                    aria-label={`${isEn ? 'Copy website' : '复制网站'} ${url}`}
+                    className="ml-auto shrink-0 rounded p-1.5 hover:text-[var(--mint)]">
+                    {copied === field ? <Check size={14} className="text-[var(--mint)]" /> : <Copy size={14} className="opacity-80" />}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {rules.length > 0 && (
+          <ul aria-label={isEn ? 'Matching rules' : '匹配规则'}
+            className={`flex flex-wrap gap-1.5 py-1 ${links.length ? 'mt-1 border-t border-[var(--glass-border)] pt-2' : ''}`}>
+            {rules.map(rule => (
+              <li key={rule} className="max-w-full break-all rounded-md bg-white/[0.07] px-2 py-1 font-mono text-xs">{rule}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </details>
   );
 }
 

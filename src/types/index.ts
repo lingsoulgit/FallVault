@@ -21,6 +21,7 @@ export interface Entry {
   username: string;
   password: string;
   website: string;
+  browser_sites?: string;
   domain?: string;
   notes: string;
   totp_secret?: string;

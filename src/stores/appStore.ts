@@ -28,6 +28,7 @@ interface AppState {
   editingEntry: Entry | null;
   newEntryPrefill: NewEntryPrefill | null;
   isSettingsOpen: boolean;
+  isBrowserPairingOpen: boolean;
   isPasswordGeneratorOpen: boolean;
   isSecurityAuditOpen: boolean;
   isTotpMigrationOpen: boolean;
@@ -62,6 +63,7 @@ interface AppState {
   setEditingEntry: (entry: Entry | null) => void;
   setNewEntryPrefill: (prefill: NewEntryPrefill | null) => void;
   setIsSettingsOpen: (open: boolean) => void;
+  setIsBrowserPairingOpen: (open: boolean) => void;
   setIsPasswordGeneratorOpen: (open: boolean) => void;
   setIsSecurityAuditOpen: (open: boolean) => void;
   setIsTotpMigrationOpen: (open: boolean) => void;
@@ -163,6 +165,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   editingEntry: null,
   newEntryPrefill: null,
   isSettingsOpen: false,
+  isBrowserPairingOpen: false,
   isPasswordGeneratorOpen: false,
   isSecurityAuditOpen: false,
   isTotpMigrationOpen: false,
@@ -185,6 +188,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setEditingEntry: (entry) => set({ editingEntry: entry }),
   setNewEntryPrefill: (prefill) => set({ newEntryPrefill: prefill }),
   setIsSettingsOpen: (open) => set({ isSettingsOpen: open }),
+  setIsBrowserPairingOpen: (open) => set({ isBrowserPairingOpen: open }),
   setIsPasswordGeneratorOpen: (open) => set({ isPasswordGeneratorOpen: open }),
   setIsSecurityAuditOpen: (open) => set({ isSecurityAuditOpen: open }),
   setIsTotpMigrationOpen: (open) => set({ isTotpMigrationOpen: open }),

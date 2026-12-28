@@ -1315,9 +1315,11 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-sql",
+ "tokio",
  "webview2-com",
  "windows",
  "windows-sys 0.52.0",
+ "winreg",
 ]
 
 [[package]]

@@ -24,6 +24,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "username",
             "password",
             "website",
+            "browser_sites",
             "domain",
             "notes",
             "totp_secret",
@@ -218,6 +219,8 @@ mod tests {
             let before = read_snapshot(&mut tx).await.unwrap();
             tx.commit().await.unwrap();
             let mut next = before.clone();
+            let sites = r#"["https://login.example.net","c{数字}-example.com"]"#;
+            next["entries"][0]["browser_sites"] = serde_json::json!(sites);
             next["fly_meta"] = serde_json::json!([]);
             next["tags"] = serde_json::json!([{"id": 11,"name":"tag","color":"orange","sort_order":0,"created_at":"time"}]);
             next["folders"] = serde_json::json!([
@@ -226,11 +229,12 @@ mod tests {
             ]);
             replace_snapshot(&pool, &before, &next).await.unwrap();
             let preserved =
-                sqlx::query("SELECT domain,icon,icon_file,deleted_at FROM entries WHERE id=3")
+                sqlx::query("SELECT domain,icon,icon_file,deleted_at,browser_sites FROM entries WHERE id=3")
                     .fetch_one(&pool)
                     .await
                     .unwrap();
             use sqlx::Row;
+            assert_eq!(preserved.get::<String, _>("browser_sites"), sites);
             assert_eq!(preserved.get::<String, _>("domain"), "example.com");
             assert_eq!(
                 preserved.get::<String, _>("icon"),

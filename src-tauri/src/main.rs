@@ -5,6 +5,8 @@
 // 半自动浏览器填充：全局热键（默认 Ins）→ 把待填账号/密码粘贴进当前焦点输入框
 mod autofill;
 mod background;
+#[cfg(windows)]
+mod browser_bridge;
 mod github_backup;
 mod screen_capture;
 mod vault_rekey;
@@ -251,6 +253,10 @@ fn show_main_window_from_tray(app: &tauri::AppHandle) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if browser_bridge::run_if_host() {
+        return;
+    }
     tauri::Builder::default()
         // 单实例：多次双击 exe 只保留一个应用，新实例聚焦已有窗口并退出
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -274,6 +280,8 @@ fn main() {
             grace_enabled: Mutex::new(false),
         }))
         .setup(|app| {
+            #[cfg(windows)]
+            browser_bridge::start(app.handle().clone());
             // 系统托盘：Show / Lock / Quit
             let show_i = MenuItem::with_id(app, "show", "打开 FallVault", true, None::<&str>)?;
             let lock_i = MenuItem::with_id(app, "lock", "锁定", true, None::<&str>)?;
@@ -344,6 +352,12 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            browser_bridge::browser_pairing,
+            #[cfg(windows)]
+            browser_bridge::browser_reply,
+            #[cfg(windows)]
+            browser_bridge::browser_diagnostics,
             vault_rekey::commit_master_password_change,
             vault_rekey::commit_entry_recovery,
             backup_snapshot::read_backup_snapshot,

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useBrowserBridge } from '@/hooks/useBrowserBridge';
 import { useDatabase } from '@/hooks/useDatabase';
 import { setTotpOffset } from '@/lib/totp';
 import { Background } from '@/components/Background';
@@ -12,6 +13,7 @@ import { IntegrityDetails, IntegrityWarning } from '@/components/IntegrityDetail
 import { useIntegrityStore } from '@/stores/integrityStore';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { SettingsPanel } from '@/components/SettingsPanel';
+import { BrowserPairing } from '@/components/BrowserPairing';
 import { PasswordGenerator } from '@/components/PasswordGenerator';
 import { SecurityAuditModal } from '@/components/SecurityAuditModal';
 import { TotpMigrationModal } from '@/components/TotpMigrationModal';
@@ -31,8 +33,9 @@ import { requestPendingVaultBackup } from '@/lib/vaultChange';
 
 function App() {
   useDatabase();
-  const { isEntryModalOpen, isSettingsOpen, isPasswordGeneratorOpen, isSecurityAuditOpen, isTotpMigrationOpen, isDetailOpen, settings } = useAppStore();
+  const { isEntryModalOpen, isSettingsOpen, isBrowserPairingOpen, isPasswordGeneratorOpen, isSecurityAuditOpen, isTotpMigrationOpen, isDetailOpen, settings } = useAppStore();
   const [locked, setLocked] = useState(true);
+  useBrowserBridge(locked);
   const [importOpen, setImportOpen] = useState(false);
 
   // Preserve grace timers and GitHub backup scheduling/in-flight work while reducing memory.
@@ -194,6 +197,7 @@ function App() {
       {!locked && isDetailOpen && <EntryDetail />}
       {!locked && isEntryModalOpen && <EntryModal />}
       {!locked && isSettingsOpen && <SettingsPanel />}
+      {!locked && isBrowserPairingOpen && <BrowserPairing />}
       {!locked && isPasswordGeneratorOpen && <PasswordGenerator />}
       {!locked && isSecurityAuditOpen && <SecurityAuditModal />}
       {!locked && isTotpMigrationOpen && <TotpMigrationModal />}

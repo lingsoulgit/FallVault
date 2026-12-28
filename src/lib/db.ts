@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS entries (
   password TEXT NOT NULL DEFAULT '',
   website TEXT DEFAULT '',
   domain TEXT NOT NULL DEFAULT '',
+  browser_sites TEXT NOT NULL DEFAULT '[]' /* 插件关联网址与推荐规则 */,
   notes TEXT DEFAULT '',
   totp_secret TEXT DEFAULT '',
   icon TEXT DEFAULT 'Lock',
@@ -128,6 +129,10 @@ async function initializeDatabase(): Promise<Database> {
   db = await Database.load(await getDbPath());
   await db.execute('PRAGMA foreign_keys = ON');
   await db.execute(INIT_SQL);
+  const columns = await db.select<{ name: string }[]>('PRAGMA table_info(entries)');
+  if (!columns.some(c => c.name === 'browser_sites')) {
+    await db.execute("ALTER TABLE entries ADD COLUMN browser_sites TEXT NOT NULL DEFAULT '[]'");
+  }
   // 兼容迁移：老库补列（ALTER TABLE 已存在列会报错，捕获忽略）
   const migrations = [
     "ALTER TABLE entries ADD COLUMN totp_secret TEXT DEFAULT ''",
@@ -342,6 +347,7 @@ export function filterEntriesByQuery(entries: Entry[], rawQuery: string): Entry[
     const haystacks: string[] = [
       e.title || '',
       e.website || '',
+      e.browser_sites || '',
       e.username || '',
       e.notes || '',
       e.totp_secret || '',
@@ -401,8 +407,8 @@ export async function createEntry(
       ? '(SELECT COALESCE(MIN(sort_order), 0) - 1 FROM entries)'
       : '(SELECT COALESCE(MAX(sort_order), -1) + 1 FROM entries)';
     const result = await getDb().execute(
-      `INSERT INTO entries (title, username, password, totp_secret, website, domain, notes, icon, icon_file, folder_id, is_favorite, custom_fields, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${sortOrderExpression})`,
+      `INSERT INTO entries (title, username, password, totp_secret, website, domain, notes, icon, icon_file, folder_id, is_favorite, custom_fields, browser_sites, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${sortOrderExpression})`,
       [
         entry.title || '',
         entry.username ? await encryptField(key as any, entry.username) : '',
@@ -416,6 +422,7 @@ export async function createEntry(
         entry.folder_id || null,
         entry.is_favorite ? 1 : 0,
         cfJson,
+        entry.browser_sites ?? '[]',
       ]
     );
     const entryId = Number(result.lastInsertId);
@@ -450,9 +457,12 @@ export async function reorderEntries(visibleIds: number[]): Promise<void> {
   markVaultChanged();
 }
 
-export async function updateEntry(id: number, entry: Partial<Entry>, tagIds?: number[], iconData?: string, iconCandidates?: readonly string[]): Promise<void> {
+export async function updateEntry(id: number, entry: Partial<Entry>, tagIds?: number[], iconData?: string, iconCandidates?: readonly string[], previousSites?: string): Promise<void> {
   const key = getMasterKey();
   const current = await getEntryById(id);
+  if (previousSites !== undefined && previousSites !== current?.browser_sites) {
+    throw new Error('关联网址已变更，请重新打开账号后编辑');
+  }
   if (current?.decryptErrors?.length) {
     throw new Error(`账号存在无法解密的字段（${current.decryptErrors.map((field) => encryptedFieldLabel(field)).join('、')}），已阻止保存以保留原始数据。`);
   }
@@ -500,12 +510,18 @@ export async function updateEntry(id: number, entry: Partial<Entry>, tagIds?: nu
       updateCols.push('custom_fields = ?');
       updateParams.push(cfJson);
     }
+    const sitesChanged = entry.browser_sites !== undefined && entry.browser_sites !== current?.browser_sites;
+    if (sitesChanged) {
+      updateCols.push('browser_sites = ?');
+      updateParams.push(entry.browser_sites);
+    }
     updateParams.push(id);
-
-    await getDb().execute(
-      `UPDATE entries SET ${updateCols.join(', ')} WHERE id = ?`,
+    if (sitesChanged) updateParams.push(current?.browser_sites ?? '[]');
+    const result = await getDb().execute(
+      `UPDATE entries SET ${updateCols.join(', ')} WHERE id = ?${sitesChanged ? ' AND browser_sites = ?' : ''}`,
       updateParams
     );
+    if (result.rowsAffected === 0) throw new Error('账号已变更，请重新打开后编辑');
     committed = true;
 
     if (tagIds !== undefined) {

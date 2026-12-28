@@ -5,7 +5,7 @@ import { isSortable } from '@dnd-kit/react/sortable';
 import {
   Folder, Inbox, Star, Hash, ChevronRight, ChevronLeft,
   Plus, Settings, Lock, Gamepad2, MessageCircle, Landmark,
-  Briefcase, Sparkles, Edit3, Trash2, ShieldAlert, GripVertical
+  Briefcase, Sparkles, Edit3, Trash2, ShieldAlert, Globe2, GripVertical
 } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -90,7 +90,7 @@ export function Sidebar() {
   const {
     folders, tags, entries, selectedFolderId, selectedTagId, favorites, trashEntries,
     isSidebarOpen, setIsSidebarOpen, setSelectedFolderId, setFolders, setTags,
-    setSelectedTagId, setSearchQuery, setIsSettingsOpen,
+    setSelectedTagId, setSearchQuery, setIsSettingsOpen, setIsBrowserPairingOpen,
     setIsPasswordGeneratorOpen, setIsSecurityAuditOpen, refreshAll, setConfirmDialog
   } = useAppStore();
   const { addToast } = useToastStore();
@@ -291,6 +291,14 @@ export function Sidebar() {
           </button>
 
           <div className="w-6 h-px bg-[rgba(192,200,216,0.1)] mt-auto" />
+
+          <button
+            onClick={() => setIsBrowserPairingOpen(true)}
+            className="w-10 h-10 rounded-xl flex items-center justify-center text-[var(--moon-dim)] hover:text-[var(--mint)] hover:bg-[rgba(210,210,220,0.1)] transition-all mb-2"
+            title={isEn ? 'Browser extension' : '浏览器插件'}
+          >
+            <Globe2 size={16} />
+          </button>
 
           <button
             onClick={() => setIsSecurityAuditOpen(true)}
@@ -549,6 +557,7 @@ export function Sidebar() {
 
       {/* 底部 */}
       <div className="p-2 pb-3 pt-3 border-t border-[rgba(192,200,216,0.06)] space-y-0.5 flex-shrink-0">
+        <SidebarItem onClick={() => setIsBrowserPairingOpen(true)} icon={<Globe2 size={15} />} label={isEn ? 'Browser extension' : '浏览器插件'} />
         <SidebarItem onClick={() => setIsSecurityAuditOpen(true)} icon={<ShieldAlert size={15} />} label={isEn ? 'Security Audit' : '安全审计'} badge={auditIssues || undefined} badgeColor={auditIssues ? '#D47070' : undefined} />
         <SidebarItem onClick={() => setIsPasswordGeneratorOpen(true)} icon={<Sparkles size={15} />} label="密码生成器" />
         <SidebarItem onClick={() => setIsSettingsOpen(true)} icon={<Settings size={15} />} label="设置" />

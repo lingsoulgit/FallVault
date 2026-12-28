@@ -12,6 +12,8 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { readFile } from '@tauri-apps/plugin-fs';
 import type { Entry } from '@/types';
+import { normalizeSite, maxSites, readSites } from '@/lib/browserSites';
+import { httpsOrigin } from '../../shared/browser';
 import { getPasswordStrength, generatePassword } from '@/lib/passwordUtils';
 import { SpecularButton } from '@/components/SpecularButton';
 import { TotpQrTools } from '@/components/TotpQrTools';
@@ -38,6 +40,9 @@ export function EntryModal() {
   const [form, setForm] = useState<Partial<Entry>>({
     title: '', username: '', password: '', website: '', notes: '', icon: '', folder_id: null, is_favorite: false,
   });
+  const [siteText, setSiteText] = useState('');
+  const [sitesEdited, setSitesEdited] = useState(false);
+  const [sitesDamaged, setSitesDamaged] = useState(false);
   const [selectedTags, setSelectedTags] = useState<number[]>([]);
   const [showPassword, setShowPassword] = useState(false);
   const [passwordHistory, setPasswordHistory] = useState<any[]>([]);
@@ -70,6 +75,14 @@ export function EntryModal() {
   const [totpInfo, setTotpInfo] = useState<{ name?: string; fromMigration: boolean } | null>(null);
 
   useEffect(() => {
+    setSitesEdited(false);
+    try {
+      setSiteText(readSites((editingEntry ?? newEntryPrefill?.entry)?.browser_sites).join('\n'));
+      setSitesDamaged(false);
+    } catch {
+      setSiteText('');
+      setSitesDamaged(true);
+    }
     setIconPreview(null);
     loadedIconCandidates.current = { website: '', images: [] };
     iconDomain.current = getWebsiteDomain(editingEntry?.website || newEntryPrefill?.entry.website || '');
@@ -285,6 +298,23 @@ export function EntryModal() {
       return;
     }
 
+    const sites = new Set<string>();
+    const primary = httpsOrigin(form.website || '');
+    for (const [line, raw] of siteText.split('\n').entries()) {
+      if (!raw.trim()) continue;
+      const site = normalizeSite(raw);
+      if (!site) {
+        addToast(isEn ? `Invalid HTTPS address or rule on line ${line + 1}` : `关联网址第 ${line + 1} 行不是有效的 HTTPS 网址或规则`, 'warning');
+        return;
+      }
+      if (site !== primary) sites.add(site);
+    }
+    if (sites.size > maxSites) {
+      addToast(isEn ? `Limit of ${maxSites} sites` : `最多添加 ${maxSites} 个关联网址或规则`, 'warning');
+      return;
+    }
+    const browser_sites = !isEditing || sitesEdited ? JSON.stringify([...sites]) : undefined;
+
     let createdEntryId: number | null = null;
     const iconForSave = customIcon !== DOMAIN_INITIAL_ICON && iconDomain.current && getWebsiteDomain(form.website || '') !== iconDomain.current ? '' : customIcon || '';
     const iconData = iconPreview?.icon === iconForSave ? iconPreview.url : undefined;
@@ -293,10 +323,10 @@ export function EntryModal() {
       ? [...loadedIconCandidates.current.images] : [];
     try {
       if (isEditing && editingEntry) {
-        await updateEntry(editingEntry.id, { ...form, icon: iconForSave, icon_file: iconForSave ? form.icon_file : '', customFields: customFields.filter(f => f.key.trim()) }, selectedTags, iconData, iconCandidates);
+        await updateEntry(editingEntry.id, { ...form, browser_sites, icon: iconForSave, icon_file: iconForSave ? form.icon_file : '', customFields: customFields.filter(f => f.key.trim()) }, selectedTags, iconData, iconCandidates, sitesEdited ? editingEntry.browser_sites : undefined);
         addToast('账号已更新', 'success');
       } else {
-        createdEntryId = await createEntry({ ...form, icon: iconForSave, icon_file: iconForSave ? form.icon_file : '', customFields: customFields.filter(f => f.key.trim()) }, selectedTags, 'start', iconData, iconCandidates);
+        createdEntryId = await createEntry({ ...form, browser_sites, icon: iconForSave, icon_file: iconForSave ? form.icon_file : '', customFields: customFields.filter(f => f.key.trim()) }, selectedTags, 'start', iconData, iconCandidates);
         addToast('账号添加成功', 'success');
         // 把暂存的附件正式写入数据库
         const pending = attachments.filter((a) => a._pending);
@@ -498,6 +528,23 @@ export function EntryModal() {
             onTitle={handleWebsiteTitle}
             onCandidatesChange={(website, images) => { loadedIconCandidates.current = { website, images }; }}
           />
+
+          <details className="rounded-xl border border-[var(--glass-border)] bg-black/20 px-3 py-2 text-[var(--moon)]"
+            key={editingEntry?.id ?? 'new-sites'}>
+            <summary className="cursor-pointer text-sm font-medium">
+              {isEn ? 'Linked sites & rules' : '关联网址与规则'}
+              {siteText.trim() && <span className="ml-2 text-xs text-[var(--mint)]">{siteText.split('\n').filter(s => s.trim()).length}</span>}
+              {sitesDamaged && <span className="ml-2 text-xs text-red-300">{isEn ? 'Unreadable' : '规则异常'}</span>}
+            </summary>
+            <textarea className="rune-input mt-3 w-full px-3 py-2 font-mono text-sm" rows={4}
+              aria-label={isEn ? 'Linked sites & rules' : '关联网址与规则'} spellCheck={false} autoComplete="off"
+              placeholder={'https://example.net\n*.example.com\nc{数字}-example.com'}
+              value={siteText} onChange={e => { setSiteText(e.target.value); setSitesEdited(true); }} />
+            <p className="mt-1 text-xs leading-5">
+              {isEn ? 'One HTTPS site per line. * matches part of a hostname, {数字} matches digits. Patterns require confirmation.'
+                : '每行一个 HTTPS 网址或规则。* 匹配一段域名（不跨点），{数字} 匹配连续数字。规则命中后需确认填写。'}
+            </p>
+          </details>
 
           {/* 分类 */}
           <div>
@@ -724,7 +771,7 @@ export function EntryModal() {
           <button onClick={() => { setIsEntryModalOpen(false); setEditingEntry(null); setNewEntryPrefill(null); }}
             className="rune-btn px-5 py-2.5 text-sm">取消</button>
           {editingEntry?.decryptErrors?.length ? <p className="text-xs text-amber-200 flex-1">{isEn ? 'Unreadable fields (saving blocked): ' : '无法解密，已阻止保存：'}{editingEntry.decryptErrors.map((field) => encryptedFieldLabel(field, isEn)).join('、')}</p> : null}
-          <SpecularButton disabled={!!editingEntry?.decryptErrors?.length} onClick={handleSave} className="px-6 py-2.5 text-sm" style={{ background: 'rgba(210,210,220,0.15)', borderColor: 'rgba(210,210,220,0.35)', color: 'var(--mint)' }}>
+          <SpecularButton disabled={!!editingEntry?.decryptErrors?.length} onClick={handleSave} className="px-6 py-2.5 text-sm" style={{ borderRadius: '12px', background: 'rgba(210,210,220,0.15)', borderColor: 'rgba(210,210,220,0.35)', color: 'var(--mint)' }}>
             <Save size={16} /> {isEditing ? '保存' : '保存'}
           </SpecularButton>
         </div>
