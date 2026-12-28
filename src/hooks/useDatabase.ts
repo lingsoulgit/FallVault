@@ -1,9 +1,11 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { initDatabase } from '@/lib/db';
 import { useAppStore } from '@/stores/appStore';
 import { initializeIconStore } from '@/lib/iconStore';
 
 export function useDatabase() {
+  const [startup, setStartup] = useState<'loading' | 'ready' | 'failed'>('loading');
   const refreshAll = useAppStore((s) => s.refreshAll);
   const selectedFolderId = useAppStore((s) => s.selectedFolderId);
   const selectedTagId = useAppStore((s) => s.selectedTagId);
@@ -15,12 +17,24 @@ export function useDatabase() {
       await initDatabase();
       const { finishRestoredSettings } = await import('@/lib/snapshotBackup');
       await finishRestoredSettings();
+      if (mounted) {
+        // The updater waits for database initialization, not the user's password.
+        const reason = await invoke<string | null>('update_ready', { success: true });
+        if (!mounted) return;
+        if (reason) sessionStorage.setItem('fallvault:updateFailure', reason);
+        setStartup('ready');
+      }
+      if (!mounted) return;
       await initializeIconStore().catch((error) => console.warn('Icon initialization deferred:', error));
       if (mounted) {
-        await refreshAll();
+        await refreshAll().catch(() => {});
       }
     }
-    init();
+    init().catch(async () => {
+      if (!mounted) return;
+      const restoring = await invoke<string | null>('update_ready', { success: false }).catch(() => false);
+      if (mounted && !restoring) setStartup(current => current === 'loading' ? 'failed' : current);
+    });
     return () => { mounted = false; };
   }, [refreshAll]);
 
@@ -28,4 +42,5 @@ export function useDatabase() {
   useEffect(() => {
     refreshAll();
   }, [selectedFolderId, selectedTagId, searchQuery, refreshAll]);
+  return startup;
 }

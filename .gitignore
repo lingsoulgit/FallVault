@@ -10,6 +10,7 @@ src-tauri/target/
 src-tauri/gen/schemas/
 
 # Release
+/dist-releases/
 *.exe
 *.msi
 *.dmg

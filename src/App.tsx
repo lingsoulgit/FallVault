@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { checkAfterUnlock } from '@/stores/updateStore';
 import { useBrowserBridge } from '@/hooks/useBrowserBridge';
 import { useDatabase } from '@/hooks/useDatabase';
 import { setTotpOffset } from '@/lib/totp';
@@ -32,7 +33,7 @@ import { mkdirAll } from '@/lib/rustFs';
 import { requestPendingVaultBackup } from '@/lib/vaultChange';
 
 function App() {
-  useDatabase();
+  const startup = useDatabase();
   const { isEntryModalOpen, isSettingsOpen, isBrowserPairingOpen, isPasswordGeneratorOpen, isSecurityAuditOpen, isTotpMigrationOpen, isDetailOpen, settings } = useAppStore();
   const [locked, setLocked] = useState(true);
   useBrowserBridge(locked);
@@ -164,6 +165,7 @@ function App() {
     setLocked(false);
     useAppStore.getState().refreshAll();
     requestPendingVaultBackup();
+    checkAfterUnlock(settings.language === 'en');
   };
 
   const handleLock = async () => {
@@ -175,7 +177,13 @@ function App() {
     <div className="relative w-screen h-screen overflow-hidden">
       <Background />
 
-      {locked ? (
+      {startup !== 'ready' ? (
+        <div data-tauri-drag-region className="relative z-10 flex h-full items-center justify-center text-sm text-[var(--moon)]">
+          {startup === 'failed'
+            ? (settings.language === 'en' ? 'Unable to open the vault. Restart FallVault.' : '保险库打开失败，请重新启动 FallVault。')
+            : 'FallVault'}
+        </div>
+      ) : locked ? (
         <LockScreen onUnlocked={handleUnlocked} />
       ) : (
         <div className="relative z-10 flex flex-col w-full h-full">

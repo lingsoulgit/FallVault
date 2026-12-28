@@ -7,6 +7,8 @@ mod autofill;
 mod background;
 #[cfg(windows)]
 mod browser_bridge;
+#[cfg(windows)]
+mod updates;
 mod github_backup;
 mod screen_capture;
 mod vault_rekey;
@@ -254,7 +256,7 @@ fn show_main_window_from_tray(app: &tauri::AppHandle) {
 
 fn main() {
     #[cfg(windows)]
-    if browser_bridge::run_if_host() {
+    if updates::is_helper() || browser_bridge::run_if_host() || updates::recovery_required() {
         return;
     }
     tauri::Builder::default()
@@ -282,6 +284,8 @@ fn main() {
         .setup(|app| {
             #[cfg(windows)]
             browser_bridge::start(app.handle().clone());
+            #[cfg(windows)]
+            app.manage(updates::Updates::default());
             // 系统托盘：Show / Lock / Quit
             let show_i = MenuItem::with_id(app, "show", "打开 FallVault", true, None::<&str>)?;
             let lock_i = MenuItem::with_id(app, "lock", "锁定", true, None::<&str>)?;
@@ -358,6 +362,18 @@ fn main() {
             browser_bridge::browser_reply,
             #[cfg(windows)]
             browser_bridge::browser_diagnostics,
+            #[cfg(windows)]
+            updates::installed_versions,
+            #[cfg(windows)]
+            updates::check_updates,
+            #[cfg(windows)]
+            updates::prepare_update,
+            #[cfg(windows)]
+            updates::discard_update,
+            #[cfg(windows)]
+            updates::install_update,
+            #[cfg(windows)]
+            updates::update_ready,
             vault_rekey::commit_master_password_change,
             vault_rekey::commit_entry_recovery,
             backup_snapshot::read_backup_snapshot,

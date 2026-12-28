@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FallVault",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "从本机 FallVault 选择账号，填写当前网站的登录信息和动态验证码。",
   "minimum_chrome_version": "106",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzlPHo4xyGZ3fSNBoGa2TKYzJJd3rqVKaapZPQ3wDhV7/JW8vHdIwKxlRk2TwFla2u/0ochoAwk0AX6fLZIereISQUdFGNdNk4371ZqNPqp8csSnd+ib+vfGuirDrNX98fif0/mmycAo9s9qY3jwh/INuN5L2/LJMowQSo0XhB/nQjzCaye7FdPp5AqupTnRMOOhnyfMORp3rQ55Pk//FuBrkathQvTw5XyJPYX53/Ux+I9gSqrUtkwNndHmH/RSGcStAg/Uh2IDaZhxSGbC1KU+yAGL1+cDCjQUkuf+JYzq7RnHSOU++sZNmfef2Ycr17BwFkm3r01S5SL9Hivp29QIDAQAB",

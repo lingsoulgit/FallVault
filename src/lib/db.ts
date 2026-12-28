@@ -133,20 +133,18 @@ async function initializeDatabase(): Promise<Database> {
   if (!columns.some(c => c.name === 'browser_sites')) {
     await db.execute("ALTER TABLE entries ADD COLUMN browser_sites TEXT NOT NULL DEFAULT '[]'");
   }
-  // 兼容迁移：老库补列（ALTER TABLE 已存在列会报错，捕获忽略）
+  // 仅跳过已有列，其他迁移错误交给更新程序处理。
   const migrations = [
-    "ALTER TABLE entries ADD COLUMN totp_secret TEXT DEFAULT ''",
-    "ALTER TABLE entries ADD COLUMN custom_fields TEXT DEFAULT ''",
-    "ALTER TABLE entries ADD COLUMN deleted_at TEXT DEFAULT NULL",
-  ];
-  for (const m of migrations) {
-    try {
-      await db.execute(m);
-    } catch {}
+    ['totp_secret', "TEXT DEFAULT ''"],
+    ['custom_fields', "TEXT DEFAULT ''"],
+    ['deleted_at', 'TEXT DEFAULT NULL'],
+    ['sort_order', 'INTEGER DEFAULT 0'],
+  ] as const;
+  for (const [name, definition] of migrations) {
+    if (!columns.some(c => c.name === name)) {
+      await db.execute(`ALTER TABLE entries ADD COLUMN ${name} ${definition}`);
+    }
   }
-  try {
-    await db.execute('ALTER TABLE entries ADD COLUMN sort_order INTEGER DEFAULT 0');
-  } catch {}
   const entryOrderMigration = await db.select<{ value: string }[]>(
     'SELECT value FROM app_metadata WHERE key = ?', ['entry_sort_order_initialized']
   );
@@ -160,9 +158,10 @@ async function initializeDatabase(): Promise<Database> {
       )`);
     await db.execute("INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('entry_sort_order_initialized', '1')");
   }
-  try {
+  const tagColumns = await db.select<{ name: string }[]>('PRAGMA table_info(tags)');
+  if (!tagColumns.some(c => c.name === 'sort_order')) {
     await db.execute('ALTER TABLE tags ADD COLUMN sort_order INTEGER DEFAULT 0');
-  } catch {}
+  }
   const tagOrderMigration = await db.select<{ value: string }[]>(
     'SELECT value FROM app_metadata WHERE key = ?', ['tag_sort_order_initialized']
   );

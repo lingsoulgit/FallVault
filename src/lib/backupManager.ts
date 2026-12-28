@@ -69,17 +69,18 @@ export async function ensureBackupDir(): Promise<string> {
 
 // 创建一次自动备份：生成加密的 .fvault 文件（与手动"恢复备份"同一种格式）
 // 加密密码使用主密码，因此恢复时输入主密码即可（与"恢复备份"完全一致）
-// 仅在已解锁（内存持有主密码）且已设置数据文件夹时执行；否则跳过
-export async function createBackup(): Promise<string | null> {
+// 自动备份需要已配置数据目录；更新前备份也允许使用默认目录。两者都需要解锁。
+export async function createBackup(purpose: 'auto' | 'update' = 'auto'): Promise<string | null> {
   try {
-    if (!isDataDirSet()) return null; // 未设置数据文件夹，禁用自动备份
+    if (purpose === 'auto' && !isDataDirSet()) return null;
     const mp = getMasterPassword();
     if (!mp) return null; // 已锁定，无法加密，跳过
     const dir = await ensureBackupDir();
-    const dest = await join(dir, `FallVault_自动备份_${ts(new Date())}_${crypto.randomUUID().slice(0, 8)}.fvault`);
+    const label = purpose === 'update' ? '更新前备份' : '自动备份';
+    const dest = await join(dir, `FallVault_${label}_${ts(new Date())}_${crypto.randomUUID().slice(0, 8)}.fvault`);
     const { content } = await buildBackupContent(mp, true, dir);
     await invoke('write_text_file', { path: dest, contents: content });
-    await pruneBackups();
+    if (purpose === 'auto') await pruneBackups();
     return dest;
   } catch (e) {
     console.error('createBackup failed', e);
@@ -97,7 +98,7 @@ export async function listBackups(): Promise<BackupInfo[]> {
     for (const name of files) {
       const full = await join(dir, name);
       const sizeBytes = await invoke<number>('file_size', { path: full }).catch(() => 0);
-      const m = name.match(/FallVault_自动备份_(\d{8})-(\d{6})(?:_[a-f0-9]+)?\.fvault/);
+      const m = name.match(/FallVault_(?:自动备份|更新前备份)_(\d{8})-(\d{6})(?:_[a-f0-9]+)?\.fvault/);
       let time = name;
       if (m) {
         const y = m[1].slice(0, 4), mo = m[1].slice(4, 6), d = m[1].slice(6, 8);
@@ -106,21 +107,21 @@ export async function listBackups(): Promise<BackupInfo[]> {
       }
       infos.push({ name, path: full, time, size: humanSize(sizeBytes), sizeBytes });
     }
-    infos.sort((a, b) => b.name.localeCompare(a.name));
+    infos.sort((a, b) => b.time.localeCompare(a.time) || b.name.localeCompare(a.name));
     return infos;
   } catch {
     return [];
   }
 }
 
-// 保留最新 max 份，删除更旧的
+// 只轮换定时自动备份，更新前的恢复点由用户管理。
 async function pruneBackups(): Promise<void> {
   try {
     const max = (await import('@/stores/appStore')).useAppStore.getState().settings.autoBackupMax || 5;
     const dir = await getBackupDir();
     const names: string[] = await invoke('list_dir_names', { path: dir });
     const files = names
-      .filter((n) => n.endsWith('.fvault') && n.startsWith('FallVault_'))
+      .filter((n) => n.endsWith('.fvault') && n.startsWith('FallVault_自动备份_'))
       .sort((a, b) => b.localeCompare(a)); // 倒序：最新在前
     const toDelete = files.slice(max);
     for (const name of toDelete) {

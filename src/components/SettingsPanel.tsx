@@ -1,9 +1,11 @@
+import { VersionUpdates } from './VersionUpdates';
+import { useUpdates } from '@/stores/updateStore';
 import { useAppStore } from '@/stores/appStore';
 import { THEMES } from '@/types';
 import { translate, LangKey } from '@/lib/i18n';
 import { BUILTIN_WALLPAPERS, DEFAULT_BG_TOKEN } from '@/lib/constants';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { X, Palette, Languages, GlassWater, Waves, ImagePlus, Film, FolderOpen, FolderCog, ShieldCheck, Lock, Timer, Save, Settings2, Smartphone, Keyboard, Github, HelpCircle, KeyRound } from 'lucide-react';
+import { X, Palette, Languages, GlassWater, Waves, ImagePlus, Film, FolderOpen, FolderCog, ShieldCheck, Lock, Timer, Save, Settings2, Smartphone, Keyboard, Github, HelpCircle, KeyRound, RefreshCw } from 'lucide-react';
 import { changeMasterPassword, lockVault, VaultIntegrityError } from '@/lib/crypto';
 import { open } from '@tauri-apps/plugin-dialog';
 import { copyFile, removePath } from '@/lib/rustFs';
@@ -34,7 +36,8 @@ export function SettingsPanel() {
   const [backupPwd2, setBackupPwd2] = useState('');
   const [backupBusy, setBackupBusy] = useState(false);
   const [integrityChecking, setIntegrityChecking] = useState(false);
-  const [activeSection, setActiveSection] = useState<'basic' | 'appearance' | 'github'>('appearance');
+  const [activeSection, setActiveSection] = useState<'basic' | 'appearance' | 'github' | 'updates'>('appearance');
+  const updating = useUpdates(s => !!s.updating);
   const [ghRepos, setGhRepos] = useState<{ full_name: string }[]>([]);
   const [ghBusy, setGhBusy] = useState(false);
   const [ghHelp, setGhHelp] = useState(false);
@@ -468,36 +471,39 @@ export function SettingsPanel() {
         {/* 头部 */}
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-lg font-bold text-[var(--moon)]">{t('settings')}</h2>
-          <button disabled={pwdLoading} onClick={() => setIsSettingsOpen(false)}
+          <button disabled={pwdLoading || updating} onClick={() => setIsSettingsOpen(false)}
             className="p-1.5 rounded-lg text-[var(--moon-faint)] hover:text-[var(--moon)] hover:bg-[rgba(192,200,216,0.08)] transition-all">
             <X size={20} />
           </button>
         </div>
 
-        {/* 分类 Tab：外观 / 基础 */}
+        {/* 设置分类 */}
         <div className="flex gap-2 mb-5 p-1 rounded-2xl" style={{ background: 'rgba(192,200,216,0.06)' }}>
           {([
             ['appearance', isEn ? 'Appearance' : '外观', Palette],
             ['basic', isEn ? 'Basics' : '基础', Settings2],
             ['github', isEn ? 'GitHub Backup' : 'GitHub 备份', Github],
+            ['updates', isEn ? 'Updates' : '版本更新', RefreshCw],
           ] as const).map(([id, label, Icon]) => (
             <button
               key={id}
+              disabled={updating}
               onClick={() => setActiveSection(id)}
-              className={`flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition-all ${
+              className={`flex-1 flex items-center justify-center gap-1.5 px-1 py-2.5 rounded-xl text-sm font-medium transition-all ${
                 activeSection === id
                   ? 'text-[#12121E] shadow-lg'
                   : 'text-[var(--moon-dim)] hover:text-[var(--moon)]'
               }`}
               style={activeSection === id ? { background: 'var(--mint)' } : {}}
             >
-              <Icon size={15} />
+              <Icon size={15} className="hidden sm:block shrink-0" />
               {label}
             </button>
           ))}
         </div>
 
         <div className="space-y-6">
+          {activeSection === 'updates' && <VersionUpdates en={isEn} />}
           {activeSection === 'appearance' && (<>
           {/* 主题 */}
           <div>
