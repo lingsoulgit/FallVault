@@ -35,6 +35,10 @@ export function VersionUpdates({ en }: { en: boolean }) {
   };
   const problem = error || installed?.browserError;
   const required = problem?.match(/^requires:(\d+\.\d+\.\d+)$/)?.[1];
+  const rateReset = problem?.match(/^rate_limit:(\d+)$/)?.[1];
+  const rateResetAt = rateReset
+    ? new Date(Number(rateReset) * 1000).toLocaleString(en ? 'en-US' : 'zh-CN')
+    : undefined;
   const peer = error?.startsWith('requires:') && failedComponent === 'browser'
     ? (en ? 'Desktop' : '桌面端') : (en ? 'Browser extension' : '浏览器插件');
   return <section className="space-y-3 text-sm text-[var(--moon)]">
@@ -44,7 +48,7 @@ export function VersionUpdates({ en }: { en: boolean }) {
         {en ? 'Check on startup' : '启动时检查更新'}
       </label>
       <button type="button" className="rune-btn flex items-center gap-2 px-3 py-2 disabled:opacity-60"
-        disabled={!!phase} onClick={() => void check()}>
+        disabled={!!phase} onClick={() => void check(false, en, true)}>
         <RefreshCw size={14} className={phase === 'check' ? 'animate-spin' : ''} />
         {en ? 'Check now' : '检查更新'}
       </button>
@@ -102,8 +106,11 @@ export function VersionUpdates({ en }: { en: boolean }) {
     })}
     {problem && <p role="alert" className="text-xs leading-5 text-red-300">{required
       ? (en ? `Update ${peer} to v${required} or later first.` : `请先将${peer}更新至 v${required} 或更高版本`)
-      : messages[problem]?.[en ? 1 : 0] ||
-      (en ? 'Could not complete update. Try again.' : '更新检查或安装未完成，请重试')}</p>}
+      : rateResetAt
+        ? (en ? `GitHub rate limit reached. Try again after ${rateResetAt}.`
+          : `GitHub 请求次数已达上限，预计 ${rateResetAt} 后恢复。`)
+        : messages[problem]?.[en ? 1 : 0] ||
+        (en ? 'Could not complete update. Try again.' : '更新检查或安装未完成，请重试')}</p>}
     {checkedAt && <div className="text-xs opacity-70">{en ? 'Last checked' : '上次检查'} · {new Date(checkedAt).toLocaleString(en ? 'en-US' : 'zh-CN')}</div>}
   </section>;
 }

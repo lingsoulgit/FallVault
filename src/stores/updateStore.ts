@@ -33,7 +33,7 @@ interface UpdateState {
   browserResult?: 'installed' | 'updated';
   toggle: () => void;
   local: () => Promise<Installed | undefined>;
-  check: (notify?: boolean, en?: boolean) => Promise<void>;
+  check: (notify?: boolean, en?: boolean, force?: boolean) => Promise<void>;
   install: (component: Component) => Promise<void>;
 }
 
@@ -52,13 +52,13 @@ export const useUpdates = create<UpdateState>((set, get) => ({
       return installed;
     } catch { set({ error: 'local' }); }
   },
-  async check(notify = false, en = false) {
+  async check(notify = false, en = false, force = false) {
     if (get().phase) return;
     set({ phase: 'check', error: undefined });
     try {
       const installed = await get().local();
       if (!installed) return;
-      const catalog = await invoke<Catalog>('check_updates');
+      const catalog = await invoke<Catalog>('check_updates', { force });
       set({ catalog, checkedAt: Date.now() });
       if (notify && getMasterKey() && get().automatic &&
           components.some(k => installed[k] && !catalog[k]?.blocked && isUpgrade(installed[k], catalog[k]?.version))) {
@@ -93,7 +93,7 @@ export const useUpdates = create<UpdateState>((set, get) => ({
         set({ browserResult: installed.browser ? 'updated' : 'installed' });
         if (catalog?.desktop?.blocked || (catalog?.browser?.latest && catalog.browser.latest !== version)
             || (catalog?.desktop?.latest && catalog.desktop.latest !== catalog.desktop.version)) {
-          try { set({ catalog: await invoke<Catalog>('check_updates'), checkedAt: Date.now() }); }
+          try { set({ catalog: await invoke<Catalog>('check_updates', { force: true }), checkedAt: Date.now() }); }
           catch (e) { set({ catalog: undefined, error: String(e) }); }
         }
       }

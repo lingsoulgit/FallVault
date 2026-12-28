@@ -1,7 +1,10 @@
 //! Windows portable releases. GitHub supplies discovery and transport only.
 //! The pinned key authenticates the component, stable version and archive.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use reqwest::blocking::Client;
+use reqwest::{
+    blocking::Client,
+    header::{HeaderMap, IF_NONE_MATCH},
+};
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -13,7 +16,7 @@ use std::{
     process::Command,
     sync::Mutex,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::Manager;
 
@@ -30,6 +33,8 @@ const BROWSER: &str = "FallVault-Browser";
 const LEGACY: &str = "FallVault-Browser-0.1.0";
 const PUBLIC: &str = include_str!("../update-key.txt");
 const MAX: u64 = 100 * 1024 * 1024;
+const DISCOVERY_CACHE: &str = "updates-cache.json";
+const DISCOVERY_CACHE_TTL: u64 = 6 * 60 * 60;
 const INVALID: &str = "invalid_package";
 const WRITE: &str = "write_failed";
 type Result<T> = std::result::Result<T, &'static str>;
@@ -62,7 +67,7 @@ fn stable(raw: &str) -> Option<Version> {
         .filter(|v| v.pre.is_empty() && v.build.is_empty())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Release {
     tag_name: String,
     draft: bool,
@@ -71,7 +76,7 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Asset {
     name: String,
     id: u64,
@@ -96,6 +101,23 @@ pub struct Available {
 pub struct Catalog {
     desktop: Option<Available>,
     browser: Option<Available>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct CachedPage {
+    etag: Option<String>,
+    releases: Vec<Release>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DiscoveryCache {
+    fetched_at: u64,
+    pages: Vec<CachedPage>,
+}
+
+struct DiscoveryPage {
+    etag: Option<String>,
+    releases: Vec<Release>,
 }
 
 // Release notes carry an index hint. The signed ZIP and the tag's commit
@@ -206,7 +228,37 @@ fn client() -> Result<Client> {
         .map_err(|_| "network")
 }
 
-fn request(client: &Client, path: &str, limit: u64, binary: bool) -> Result<Vec<u8>> {
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn rate_limit_error(headers: &HeaderMap) -> String {
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .or_else(|| {
+            headers
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|seconds| now_secs().saturating_add(seconds))
+        });
+    reset.map_or_else(
+        || "rate_limit".to_string(),
+        |timestamp| format!("rate_limit:{timestamp}"),
+    )
+}
+
+fn request(
+    client: &Client,
+    path: &str,
+    limit: u64,
+    binary: bool,
+) -> std::result::Result<Vec<u8>, String> {
     let mut req = client.get(format!("https://api.github.com/repos/{REPO}/{path}"));
     if binary {
         req = req.header("Accept", "application/octet-stream");
@@ -215,45 +267,140 @@ fn request(client: &Client, path: &str, limit: u64, binary: bool) -> Result<Vec<
             .header("Accept", "application/vnd.github+json")
             .timeout(Duration::from_secs(20));
     }
-    let response = req.send().map_err(|_| "network")?;
+    let response = req.send().map_err(|_| "network".to_string())?;
     match response.status().as_u16() {
         200 => (),
-        403 | 429 => return Err("rate_limit"),
-        404 => return Err("unavailable"),
-        _ => return Err("network"),
+        403 | 429 => return Err(rate_limit_error(response.headers())),
+        404 => return Err("unavailable".to_string()),
+        _ => return Err("network".to_string()),
     }
     let mut bytes = Vec::new();
     response
         .take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "network")?;
+        .map_err(|_| "network".to_string())?;
     if bytes.len() as u64 > limit {
-        return Err(INVALID);
+        return Err(INVALID.to_string());
     }
     Ok(bytes)
 }
 
-fn discover() -> Result<Catalog> {
-    let client = client()?;
+fn cache_path() -> std::result::Result<PathBuf, String> {
+    Ok(recovery::config()
+        .map_err(str::to_string)?
+        .join(DISCOVERY_CACHE))
+}
+
+fn load_discovery_cache() -> Option<DiscoveryCache> {
+    let path = cache_path().ok()?;
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn save_discovery_cache(cache: &DiscoveryCache) {
+    let Ok(path) = cache_path() else { return };
+    let Some(parent) = path.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let _ = fs::write(path, bytes);
+}
+
+fn catalog_from_pages(pages: &[CachedPage]) -> std::result::Result<Catalog, String> {
     let mut result = Releases::default();
-    for page in 1..=10 {
-        let bytes = request(
-            &client,
-            &format!("releases?per_page=100&page={page}"),
-            8 * 1024 * 1024,
-            false,
-        )?;
-        let rows: Vec<Release> = serde_json::from_slice(&bytes).map_err(|_| "bad_response")?;
-        let last = rows.len() < 100;
-        for release in rows {
+    for page in pages {
+        for release in page.releases.iter().cloned() {
             result.consider(release);
         }
+    }
+    let browser = current(&root().map_err(str::to_string)?, Component::Browser)
+        .ok()
+        .flatten();
+    Ok(result.plan(
+        DESKTOP,
+        browser.as_deref(),
+        &archive::browser_floor().map_err(str::to_string)?,
+    ))
+}
+
+fn discovery_page(
+    client: &Client,
+    path: &str,
+    cached: Option<&CachedPage>,
+) -> std::result::Result<DiscoveryPage, String> {
+    let mut req = client
+        .get(format!("https://api.github.com/repos/{REPO}/{path}"))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(20));
+    if let Some(etag) = cached.and_then(|page| page.etag.as_deref()) {
+        req = req.header(IF_NONE_MATCH, etag);
+    }
+    let response = req.send().map_err(|_| "network".to_string())?;
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    match response.status().as_u16() {
+        200 => {
+            let mut bytes = Vec::new();
+            response
+                .take(8 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "network".to_string())?;
+            if bytes.len() > 8 * 1024 * 1024 {
+                return Err(INVALID.to_string());
+            }
+            let releases =
+                serde_json::from_slice(&bytes).map_err(|_| "bad_response".to_string())?;
+            Ok(DiscoveryPage { etag, releases })
+        }
+        304 => cached
+            .cloned()
+            .map(|page| DiscoveryPage {
+                etag: page.etag,
+                releases: page.releases,
+            })
+            .ok_or_else(|| "network".to_string()),
+        403 | 429 => Err(rate_limit_error(response.headers())),
+        404 => Err("unavailable".to_string()),
+        _ => Err("network".to_string()),
+    }
+}
+
+fn discover(force: bool) -> std::result::Result<Catalog, String> {
+    let cached = load_discovery_cache();
+    let fresh = cached
+        .as_ref()
+        .is_some_and(|cache| now_secs().saturating_sub(cache.fetched_at) < DISCOVERY_CACHE_TTL);
+    if !force && fresh {
+        return catalog_from_pages(&cached.unwrap().pages);
+    }
+    let client = client()?;
+    let mut pages = Vec::new();
+    for page in 1..=10 {
+        let path = format!("releases?per_page=100&page={page}");
+        let fetched = discovery_page(
+            &client,
+            &path,
+            cached.as_ref().and_then(|cache| cache.pages.get(page - 1)),
+        )?;
+        let last = fetched.releases.len() < 100;
+        pages.push(CachedPage {
+            etag: fetched.etag,
+            releases: fetched.releases,
+        });
         if last {
-            let browser = current(&root()?, Component::Browser).ok().flatten();
-            return Ok(result.plan(DESKTOP, browser.as_deref(), &archive::browser_floor()?));
+            save_discovery_cache(&DiscoveryCache {
+                fetched_at: now_secs(),
+                pages: pages.clone(),
+            });
+            return catalog_from_pages(&pages);
         }
     }
-    Err("bad_response")
+    Err("bad_response".to_string())
 }
 
 struct Package {
@@ -785,10 +932,13 @@ pub fn installed_versions() -> Result<serde_json::Value> {
 }
 
 #[tauri::command]
-pub async fn check_updates(app: tauri::AppHandle) -> Result<Catalog> {
-    let catalog = tauri::async_runtime::spawn_blocking(discover)
+pub async fn check_updates(
+    app: tauri::AppHandle,
+    force: bool,
+) -> std::result::Result<Catalog, String> {
+    let catalog = tauri::async_runtime::spawn_blocking(move || discover(force))
         .await
-        .map_err(|_| "network")??;
+        .map_err(|_| "network".to_string())??;
     *app.state::<Updates>().catalog.lock().unwrap() = catalog.clone();
     Ok(catalog)
 }
@@ -930,10 +1080,33 @@ mod tests {
         }))
         .unwrap()
     }
+
+    #[test]
+    fn rate_limit_error_keeps_github_recovery_timestamp() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset", "1700000000".parse().unwrap());
+        assert_eq!(rate_limit_error(&headers), "rate_limit:1700000000");
+    }
+
+    #[test]
+    fn discovery_cache_round_trips_etag_and_release_rows() {
+        let cache = DiscoveryCache {
+            fetched_at: 1700000000,
+            pages: vec![CachedPage {
+                etag: Some("\"release-etag\"".into()),
+                releases: vec![release("desktop-v1.1.10")],
+            }],
+        };
+        let encoded = serde_json::to_vec(&cache).unwrap();
+        let decoded: DiscoveryCache = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.fetched_at, cache.fetched_at);
+        assert_eq!(decoded.pages[0].etag, cache.pages[0].etag);
+        assert_eq!(decoded.pages[0].releases[0].tag_name, "desktop-v1.1.10");
+    }
     #[test]
     #[ignore = "read-only GitHub Releases connectivity check"]
     fn public_releases() {
-        let catalog = discover().unwrap();
+        let catalog = discover(true).unwrap();
         println!(
             "desktop={:?} browser={:?}",
             catalog.desktop.map(|v| v.version),
