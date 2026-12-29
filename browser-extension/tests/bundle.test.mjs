@@ -385,13 +385,19 @@ test('built popup reads a login on demand, allows editing and sends nothing sens
     await waitFor(() => doc.querySelector('.editor'));
   };
   await edit();
+  assert.deepEqual([...doc.querySelectorAll('.editor label')].map(el => el.textContent.trim()), ['标题', '账号', '密码']);
+  assert.equal(doc.querySelector('[aria-label="标题"]').value, 'account.example.org');
   assert.equal(doc.querySelector('[aria-label="账号"]').value, 'bob');
   assert.equal(doc.querySelector('#credential').type, 'password');
   assert.equal(doc.querySelector('#credential').value, 'sample');
   doc.querySelector('.editor .actions button').click();
   await waitFor(() => doc.querySelector('.save-account'));
   assert.equal(writes.length, 0);
+  page.site.document.title = '  登录 | Example  ';
   await edit();
+  const title = doc.querySelector('[aria-label="标题"]');
+  assert.equal(title.value, '登录 | Example');
+  inputValue(page, title, '我的工作账号');
   inputValue(page, doc.querySelector('#credential'), 'changed');
   await waitFor(() => doc.querySelector('#credential').value === 'changed');
   doc.querySelector('.editor .primary').click();
@@ -400,7 +406,7 @@ test('built popup reads a login on demand, allows editing and sends nothing sens
   assert.equal(writes[0].action, 'save');
   assert.equal(writes[0].password, 'changed');
   assert.equal(writes[0].id, undefined);
-  assert.equal(writes[0].title, 'account.example.org');
+  assert.equal(writes[0].title, '我的工作账号');
   assert.deepEqual(Object.keys(local.data), ['token']);
   assert.deepEqual(Object.keys(session.data), []);
   assert.deepEqual(page.values(), ['bob', 'sample']);
@@ -423,6 +429,8 @@ test('password update on an account card accepts typed input without a web form'
   const { doc, window } = page;
   doc.querySelector('.edit-password').click();
   await waitFor(() => doc.querySelector('#credential'));
+  assert.equal(doc.querySelector('[aria-label="标题"]'), null);
+  assert.equal(doc.querySelector('.editor .target strong').textContent, 'Work');
   assert.equal(doc.querySelector('#credential').value, '');
   assert.equal(doc.querySelector('.editor .primary').disabled, true);
   inputValue(page, doc.querySelector('#credential'), 'replacement');

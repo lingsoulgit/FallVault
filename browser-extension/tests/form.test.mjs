@@ -124,7 +124,15 @@ test('manual capture only reads the current visible local login when explicitly 
     '<input type=password autocomplete=one-time-code value=123456></form>');
   assert.equal(run(origin).captured, undefined);
   assert.equal(run('https://other.example', 'capture').captured, undefined);
-  assert.deepEqual({ ...run(origin, 'capture').captured }, { ...creds, changing: false });
+  assert.deepEqual({ ...run(origin, 'capture').captured }, { ...creds, title: '', changing: false });
+  window.close();
+});
+
+test('manual capture takes the current page title within the desktop limit without splitting emoji', () => {
+  const { run, window } = fixture('<title>  登录 - Example  </title>');
+  assert.equal(run(origin, 'capture').captured.title, '登录 - Example');
+  window.document.title = 'x'.repeat(255) + '🌐';
+  assert.equal(run(origin, 'capture').captured.title, 'x'.repeat(255));
   window.close();
 });
 

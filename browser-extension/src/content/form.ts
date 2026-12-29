@@ -1,6 +1,6 @@
 import type { Fields, FillMode } from '../../../shared/browser.ts';
 
-export type Captured = { username: string; password: string; changing: boolean };
+export type Captured = { title: string; username: string; password: string; changing: boolean };
 export type PageForm = { login: Exclude<FillMode, 'otp'> | null; otp: boolean; filled: boolean; captured?: Captured };
 
 // Chrome serialises this function. Keep everything it needs inside its body.
@@ -94,6 +94,7 @@ export function pageForm(origin: string, mode?: FillMode | 'capture', values?: F
   const user = users.length === 1 ? users[0] : plainLogin ? candidates[0] : null;
   if (mode === 'capture') {
     if (safe()) result.captured = {
+      title: document.title.trim().slice(0, 256).replace(/[\uD800-\uDBFF]$/, '').trimEnd(),
       username: user?.value.trim() || '', password: source?.value || '', changing,
     };
     return result;

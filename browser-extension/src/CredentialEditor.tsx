@@ -14,7 +14,7 @@ export function CredentialEditor({ editor, page, busy, setBusy, cancel, finish, 
   const { draft: { choices, approval }, captured, targetId } = editor;
   const [username, setUsername] = useState(captured?.username ?? '');
   const [password, setPassword] = useState(captured?.password ?? '');
-  const [title, setTitle] = useState(new URL(page.origin).hostname);
+  const [title, setTitle] = useState(() => captured?.title || new URL(page.origin).hostname);
   const [visible, setVisible] = useState(false);
   const [selection, setSelection] = useState('');
   const name = username.trim();
@@ -47,6 +47,9 @@ export function CredentialEditor({ editor, page, busy, setBusy, cancel, finish, 
   return <article className="editor" aria-label={update ? '更新密码' : '新增账号'}>
     <h1>{update ? '更新密码' : '新增账号'}</h1>
     {captured?.changing && !captured.password && <p>请核对并手动输入新密码。</p>}
+    {!update && <label>标题
+      <input aria-label="标题" autoComplete="off" disabled={busy} value={title} onChange={e => setTitle(e.target.value)} />
+    </label>}
     {!targetId && <label>账号
       <input aria-label="账号" autoComplete="off" placeholder="输入用户名或邮箱" disabled={busy}
         value={username} onChange={e => { setUsername(e.target.value); setSelection(''); }} />
@@ -61,9 +64,6 @@ export function CredentialEditor({ editor, page, busy, setBusy, cancel, finish, 
       <strong><bdi>{selected.title}</bdi></strong> · <bdi>{selected.username || '无用户名'}</bdi>
       {selected.website !== page.origin && <div className="candidate">原网站 <bdi>{selected.website || '无主网址'}</bdi></div>}
     </div>}
-    {!update && <label>标题
-      <input aria-label="标题" autoComplete="off" disabled={busy} value={title} onChange={e => setTitle(e.target.value)} />
-    </label>}
     <label htmlFor="credential">{update || captured?.changing ? '新密码' : '密码'}</label>
     <div className="secret">
       <input id="credential" type={visible ? 'text' : 'password'} autoComplete="off" spellCheck={false}
