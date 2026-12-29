@@ -164,12 +164,12 @@ function simulate(failure, initialUrl = origin + '/login', handleRequest) {
       doc.querySelector('form button').click();
     }
     await waitFor(() => (handleRequest && doc.querySelector('.lookup')) ||
-      doc.querySelectorAll('article button').length === 2 || doc.querySelector('[role=alert]'));
+      doc.querySelectorAll('.actions button').length === 2 || doc.querySelector('[role=alert]'));
     if (!allowError) assert.equal(doc.querySelector('[role=alert]')?.textContent, undefined);
     return {
       doc, site, window,
       values: () => Array.from(site.document.querySelectorAll('input'), input => input.value),
-      buttons: doc.querySelectorAll('article button'),
+      buttons: doc.querySelectorAll('.actions button'),
     };
   };
   return { open, local, session, calls };
@@ -359,4 +359,137 @@ test('built popup aborts when active site changes while waiting for the desktop'
   await waitFor(() => page.doc.querySelector('[role=alert]'));
   assert.deepEqual(page.values(), ['']);
   page.window.close();
+});
+
+function inputValue(page, input, text) {
+  Object.getOwnPropertyDescriptor(page.window.HTMLInputElement.prototype, 'value').set.call(input, text);
+  input.dispatchEvent(new page.window.Event('input', { bubbles: true }));
+}
+
+test('built popup reads a login on demand, allows editing and sends nothing sensitive on cancel', async () => {
+  const writes = [];
+  const { open, local, session, calls } = simulate(null, origin, msg => {
+    if (msg.action === 'list') return { accounts: [] };
+    if (msg.action === 'prepareSave') {
+      assert.equal(msg.password, undefined);
+      return { draft: { choices: [], approval: 'new' } };
+    }
+    writes.push(msg);
+    return { saved: 'created', id: 8 };
+  });
+  const page = await open('<input autocomplete=username value=bob><input type=password value=sample>');
+  const { doc, window } = page;
+  assert.deepEqual(calls, ['probe', 'ping', 'list']);
+  const edit = async () => {
+    doc.querySelector('.save-account').click();
+    await waitFor(() => doc.querySelector('.editor'));
+  };
+  await edit();
+  assert.equal(doc.querySelector('[aria-label="账号"]').value, 'bob');
+  assert.equal(doc.querySelector('#credential').type, 'password');
+  assert.equal(doc.querySelector('#credential').value, 'sample');
+  doc.querySelector('.editor .actions button').click();
+  await waitFor(() => doc.querySelector('.save-account'));
+  assert.equal(writes.length, 0);
+  await edit();
+  inputValue(page, doc.querySelector('#credential'), 'changed');
+  await waitFor(() => doc.querySelector('#credential').value === 'changed');
+  doc.querySelector('.editor .primary').click();
+  await waitFor(() => doc.querySelector('.done') && calls.at(-1) === 'list');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].action, 'save');
+  assert.equal(writes[0].password, 'changed');
+  assert.equal(writes[0].id, undefined);
+  assert.equal(writes[0].title, 'account.example.org');
+  assert.deepEqual(Object.keys(local.data), ['token']);
+  assert.deepEqual(Object.keys(session.data), []);
+  assert.deepEqual(page.values(), ['bob', 'sample']);
+  window.close();
+});
+
+test('password update on an account card accepts typed input without a web form', async () => {
+  const account = { id: 2, username: 'bob', title: 'Work', website: origin };
+  const writes = [];
+  const { open } = simulate(null, origin, msg => {
+    if (msg.action === 'list') return { accounts: [account] };
+    if (msg.action === 'prepareSave') {
+      assert.equal(msg.targetId, 2);
+      return { draft: { choices: [account], approval: 'edit' } };
+    }
+    writes.push(msg);
+    return { saved: 'updated', id: 2 };
+  });
+  const page = await open('<p>Welcome</p>');
+  const { doc, window } = page;
+  doc.querySelector('.edit-password').click();
+  await waitFor(() => doc.querySelector('#credential'));
+  assert.equal(doc.querySelector('#credential').value, '');
+  assert.equal(doc.querySelector('.editor .primary').disabled, true);
+  inputValue(page, doc.querySelector('#credential'), 'replacement');
+  await waitFor(() => !doc.querySelector('.editor .primary').disabled);
+  doc.querySelector('.editor .primary').click();
+  await waitFor(() => doc.querySelector('.done'));
+  assert.equal(writes[0].id, 2);
+  assert.equal(writes[0].targetId, 2);
+  assert.equal(writes[0].password, 'replacement');
+  assert.match(doc.querySelector('.done').textContent, /已更新密码/);
+  window.close();
+});
+
+test('duplicate logins require selecting a record and a page change cancels the write', async () => {
+  const choices = [1, 2].map(id => ({ id, username: 'bob', title: 'Work', website: origin }));
+  const { open, calls } = simulate(null, origin, msg => {
+    if (msg.action === 'list') return { accounts: choices };
+    return { draft: { choices, approval: 'update' } };
+  });
+  const page = await open('<input name=username value=bob><input type=password autocomplete=new-password value=after>');
+  const { doc, window } = page;
+  doc.querySelector('.save-account').click();
+  await waitFor(() => doc.querySelector('.editor select'));
+  assert.equal(doc.querySelector('.editor .primary').disabled, true);
+  const select = doc.querySelector('.editor select');
+  select.value = '2';
+  select.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await waitFor(() => !doc.querySelector('.editor .primary').disabled);
+  window.chrome.tabs.query = async () => [{ id: 11, url: 'https://other.example.org/' }];
+  doc.querySelector('.editor .primary').click();
+  await waitFor(() => doc.querySelector('[role=alert]'));
+  assert.equal(doc.querySelector('#credential'), null);
+  assert.equal(calls.at(-1), 'prepareSave');
+  window.close();
+});
+
+test('built popup and desktop agree on exact aliases, reselecting duplicates and unchanged passwords', async () => {
+  const { browserRequest, BrowserApprovals } = await import('../../src/lib/browserVault.ts');
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE entries(id INTEGER PRIMARY KEY, title TEXT, website TEXT, browser_sites TEXT, username TEXT,
+          password TEXT, totp_secret TEXT, deleted_at TEXT, is_favorite INTEGER, sort_order INTEGER);
+          INSERT INTO entries VALUES(1,'Work','https://other.example.org','["${origin}"]','bob','initial','',NULL,0,0);
+          INSERT INTO entries VALUES(2,'Test','${origin}','[]','bob','current','',NULL,0,0)`);
+  const vault = {
+    approvals: new BrowserApprovals(), pairing: 'test', unlocked: () => true, salt: async () => 'salt',
+    decrypt: async value => value, encrypt: async value => value,
+    select: async (sql, args) => db.prepare(sql).all(...args),
+    commit: async () => assert.fail('unchanged password should skip writing'),
+  };
+  const { open, calls } = simulate(null, origin, msg => browserRequest(JSON.parse(JSON.stringify(msg)), vault));
+  const page = await open('<input name=username value=bob><input type=password autocomplete=new-password value=current>');
+  const { doc, window } = page;
+  try {
+    doc.querySelector('.save-account').click();
+    await waitFor(() => doc.querySelector('.editor select'));
+    const select = doc.querySelector('.editor select');
+    assert.equal(select.options.length, 3);
+    select.value = '2';
+    select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    await waitFor(() => !doc.querySelector('.editor .primary').disabled);
+    doc.querySelector('.editor .primary').click();
+    await waitFor(() => doc.querySelector('.done') && calls.at(-1) === 'list');
+    assert.match(doc.querySelector('.done').textContent, /无需更新/);
+    assert.deepEqual(calls.slice(-3), ['prepareSave', 'save', 'list']);
+  } finally {
+    window.close();
+    db.close();
+  }
 });

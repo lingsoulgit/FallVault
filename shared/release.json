@@ -1,4 +1,4 @@
 {
   "desktop": { "minimumPeer": "0.1.0" },
-  "browser": { "minimumPeer": "1.1.10" }
+  "browser": { "minimumPeer": "1.1.12" }
 }

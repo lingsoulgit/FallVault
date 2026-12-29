@@ -33,7 +33,7 @@ use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 const HOST: &str = "com.fall.fallvault";
 const EXTENSION: &str = "chrome-extension://cfcajlnngcojmncfhjjcmhpbgmageaob/";
-const REQUEST_LIMIT: usize = 4096;
+const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 // Native Messaging is registered by browser family, so every profile/window
 // launched by these Chromium-family browsers can use the same host.

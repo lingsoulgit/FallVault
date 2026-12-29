@@ -219,3 +219,83 @@ test('expired, locked or stale recommendations cannot release credentials', asyn
   assert.equal((await browserRequest(req, vault)).error, 'mismatch');
   assert.ok(!vault.decrypted.includes('dummy'));
 });
+
+function writer() {
+  const vault = fixture();
+  vault.writes = [];
+  vault.salt = async () => 'current';
+  vault.encrypt = async value => 'cipher:' + value;
+  vault.commit = async (change, salt) => {
+    assert.equal(salt, 'current');
+    vault.writes.push(change);
+    return change.kind === 'create' ? 5 : change.id;
+  };
+  return vault;
+}
+const prepare = { action: 'prepareSave', origin };
+const save = { action: 'save', origin, username: 'alice', title: 'Example', password: 'new value' };
+
+test('manual save offers only exact sites, creates encrypted fields and never echoes a password', async () => {
+  const v = writer();
+  const { draft } = await browserRequest(prepare, v);
+  assert.deepEqual(draft.choices.map(c => c.id), [1, 2]);
+  assert.deepEqual(v.decrypted, ['alice', 'bob']);
+  assert.doesNotMatch(JSON.stringify(draft), /dummy|totp|password/);
+  assert.equal(v.writes.length, 0);
+  const req = { ...save, username: 'carol', approval: draft.approval };
+  assert.deepEqual(await browserRequest(req, v), { saved: 'created', id: 5 });
+  assert.deepEqual(v.writes, [{ kind: 'create', username: 'cipher:carol', title: 'Example',
+    website: origin, password: 'cipher:new value', last_id: 4 }]);
+  assert.deepEqual(await browserRequest(req, v), { error: 'mismatch' });
+  assert.equal(v.writes.length, 1);
+});
+
+test('manual updates require the selected identity, preserve history, and skip identical passwords', async () => {
+  const v = writer();
+  const attempt = async fields => {
+    const { draft } = await browserRequest(prepare, v);
+    return browserRequest({ ...save, ...fields, approval: draft.approval }, v);
+  };
+  assert.deepEqual(await attempt({}), { error: 'mismatch' });
+  assert.deepEqual(await attempt({ id: 2 }), { error: 'mismatch' });
+  assert.deepEqual(await attempt({ id: 1, password: 'dummy' }), { saved: 'unchanged', id: 1 });
+  assert.equal(v.writes.length, 0);
+  assert.deepEqual(await attempt({ id: 1 }), { saved: 'updated', id: 1 });
+  assert.equal(v.writes[0].history, 'cipher:dummy');
+  assert.equal(v.writes[0].password, 'cipher:new value');
+  assert.equal(v.writes[0].totp_secret, undefined);
+  assert.deepEqual(await attempt({ id: 2, username: 'bob' }), { saved: 'updated', id: 2 });
+  assert.equal(v.writes[1].history, null);
+});
+
+test('a manual save cannot cross profiles, origins, sessions or a concurrent password edit', async () => {
+  const v = writer();
+  const { draft } = await browserRequest(prepare, v);
+  const req = { ...save, id: 1, approval: draft.approval };
+  for (const overrides of [{ pairing: 'other' }, { approvals: new BrowserApprovals() }, { salt: async () => 'next' }]) {
+    assert.deepEqual(await browserRequest(req, { ...v, ...overrides }), { error: 'mismatch' });
+  }
+  assert.deepEqual(await browserRequest({ ...req, origin: 'https://another.example.org' }, v), { error: 'mismatch' });
+  assert.deepEqual(await browserRequest({ ...req, origin: 'http://example.org' }, v), { error: 'invalid' });
+  assert.deepEqual(await browserRequest({ ...req, password: '' }, v), { error: 'invalid' });
+  v.db.exec("UPDATE entries SET password='other' WHERE id=1");
+  assert.deepEqual(await browserRequest(req, v), { error: 'mismatch' });
+  const fresh = await browserRequest(prepare, v);
+  v.encrypt = async () => { v.unlocked = () => false; return 'cipher'; };
+  assert.deepEqual(await browserRequest({ ...req, approval: fresh.draft.approval }, v), { error: 'locked' });
+  assert.equal(v.writes.length, 0);
+});
+
+test('direct card update binds to a selected search result without associating its website', async () => {
+  const v = writer();
+  const direct = { ...prepare, targetId: 4 };
+  assert.deepEqual(await browserRequest(direct, v), { error: 'mismatch' });
+  const { accounts } = await browserRequest({ action: 'search', origin, query: 'other' }, v);
+  const { draft } = await browserRequest({ ...direct, candidate: accounts[0].candidate.approval }, v);
+  assert.equal(draft.choices[0].website, origin + '.example.com');
+  const req = { ...save, targetId: 4, username: 'other', approval: draft.approval };
+  assert.deepEqual(await browserRequest({ ...req, id: 1 }, v), { error: 'invalid' });
+  assert.deepEqual(await browserRequest({ ...req, id: 4 }, v), { saved: 'updated', id: 4 });
+  assert.equal(v.writes[0].website, origin + '.example.com');
+  assert.equal(v.writes[0].browser_sites, '[]');
+});

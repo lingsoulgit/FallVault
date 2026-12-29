@@ -8,6 +8,8 @@ mod background;
 #[cfg(windows)]
 mod browser_bridge;
 #[cfg(windows)]
+mod browser_credentials;
+#[cfg(windows)]
 mod updates;
 mod github_backup;
 mod screen_capture;
@@ -360,6 +362,8 @@ fn main() {
             browser_bridge::browser_pairing,
             #[cfg(windows)]
             browser_bridge::browser_reply,
+            #[cfg(windows)]
+            browser_credentials::commit_browser_credential,
             #[cfg(windows)]
             browser_bridge::browser_diagnostics,
             #[cfg(windows)]

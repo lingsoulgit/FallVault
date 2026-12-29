@@ -1,9 +1,10 @@
 import type { Fields, FillMode } from '../../../shared/browser.ts';
 
-export type PageForm = { login: Exclude<FillMode, 'otp'> | null; otp: boolean; filled: boolean };
+export type Captured = { username: string; password: string; changing: boolean };
+export type PageForm = { login: Exclude<FillMode, 'otp'> | null; otp: boolean; filled: boolean; captured?: Captured };
 
 // Chrome serialises this function. Keep everything it needs inside its body.
-export function pageForm(origin: string, mode?: FillMode, values?: Fields): PageForm {
+export function pageForm(origin: string, mode?: FillMode | 'capture', values?: Fields): PageForm {
   const result: PageForm = { login: null, otp: false, filled: false };
   const safe = () => window.top === window && location.protocol === 'https:' &&
     location.origin === origin && document.visibilityState === 'visible';
@@ -66,13 +67,37 @@ export function pageForm(origin: string, mode?: FillMode, values?: Fields): Page
   const passwords = inputs.filter(el => el.type === 'password' && !isOtp(el));
   const password = passwords.length === 1 && !autocomplete(passwords[0], 'new-password') &&
     !/confirm|repeat|new.?pass|确认密码|新密码/i.test(hint(passwords[0])) ? passwords[0] : null;
+  // Read values only on an explicit click on “保存账号”. Never infer the new
+  // password by field position when a page also asks for the old password.
+  let source = password;
+  let changing = false;
+  if (mode === 'capture') {
+    const repeated = (el: HTMLInputElement) => /confirm|repeat|retype|确认|重复|再次/i.test(hint(el));
+    const old = (el: HTMLInputElement) => /(?:old|current).?(?:pass|pwd)|旧密码|原密码|当前密码/i.test(hint(el));
+    const fresh = passwords.filter(el => !old(el) && !autocomplete(el, 'current-password') &&
+      (autocomplete(el, 'new-password') || /new.?(?:pass|pwd)|新密码/i.test(hint(el))));
+    if (fresh.length) {
+      changing = true;
+      const primary = fresh.filter(el => !repeated(el));
+      const next = primary[0];
+      const others = passwords.filter(el => el !== next && !old(el) && !autocomplete(el, 'current-password'));
+      source = next && passwords.every(el => el.form === next.form) && others.length <= 1 &&
+        others.every(el => (repeated(el) || fresh.includes(el)) && el.value === next.value) ? next : null;
+    } else if (source && (old(source) || repeated(source))) source = null;
+  }
   const candidates = inputs.filter(el => el.type !== 'password' && !isOtp(el) &&
-    (!password || (el.form === password.form && inputs.indexOf(el) < inputs.indexOf(password))));
+    (!source || (el.form === source.form && inputs.indexOf(el) < inputs.indexOf(source))));
   const users = candidates.filter(el => el.type === 'email' || autocomplete(el, 'username') ||
     /user|e-?mail|account|login|phone|mobile|账号|账户|邮箱|用户|手机/i.test(hint(el)));
-  const plainLogin = password?.form && candidates.length === 1 && candidates[0].type === 'text' &&
+  const plainLogin = source?.form && candidates.length === 1 && candidates[0].type === 'text' &&
     !hint(candidates[0]).trim() && !candidates[0].autocomplete;
   const user = users.length === 1 ? users[0] : plainLogin ? candidates[0] : null;
+  if (mode === 'capture') {
+    if (safe()) result.captured = {
+      username: user?.value.trim() || '', password: source?.value || '', changing,
+    };
+    return result;
+  }
   if (password) result.login = user ? 'login' : 'password';
   else if (!passwords.length && user) result.login = 'username';
 

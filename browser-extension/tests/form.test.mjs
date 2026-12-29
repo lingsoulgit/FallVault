@@ -118,3 +118,30 @@ test('recheck password target after username events', () => {
   assert.equal(run(origin, 'login', creds).filled, false);
   assert.equal(inputs[1].value, '');
 });
+
+test('manual capture only reads the current visible local login when explicitly requested', () => {
+  const { run, window } = fixture('<form><input name=username value=alice><input type=password value=dummy>' +
+    '<input type=password autocomplete=one-time-code value=123456></form>');
+  assert.equal(run(origin).captured, undefined);
+  assert.equal(run('https://other.example', 'capture').captured, undefined);
+  assert.deepEqual({ ...run(origin, 'capture').captured }, { ...creds, changing: false });
+  window.close();
+});
+
+test('manual capture recognises a new password and rejects ambiguous or mismatched values', () => {
+  for (const [markup, expected] of [
+    ['<input type=password autocomplete=current-password value=before>' +
+      '<input type=password autocomplete=new-password value=after><input type=password autocomplete=new-password value=after>', 'after'],
+    ['<input type=password name=oldPassword value=before><input type=password name=newPassword value=after>' +
+      '<input type=password name=confirmPassword value=wrong>', ''],
+    ['<input type=password name=oldPassword value=before>', ''],
+    ['<input type=password value=a><input type=password value=b>', ''],
+    ['<input type=password autocomplete=one-time-code value=123456>', ''],
+    ['<form action="https://other.example"><input type=password value=wrong></form>', ''],
+    ['<input type=password hidden value=wrong>', ''],
+  ]) {
+    const { run, window } = fixture(markup);
+    assert.equal(run(origin, 'capture').captured.password, expected);
+    window.close();
+  }
+});

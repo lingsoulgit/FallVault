@@ -2,11 +2,16 @@ export type FillMode = 'login' | 'username' | 'password' | 'otp';
 export type BrowserClient = {
   browser: string;
 };
+export type SaveChoice = { id: number; username: string; title: string; website: string | null };
+export type SaveDraft = { choices: SaveChoice[]; approval: string };
 export type VaultRequest =
   | { action: 'probe' }
   | { action: 'ping'; client?: BrowserClient }
   | { action: 'list'; origin: string; client?: BrowserClient }
   | { action: 'search'; origin: string; query: string; client?: BrowserClient }
+  | { action: 'prepareSave'; origin: string; targetId?: number; candidate?: string; client?: BrowserClient }
+  | { action: 'save'; origin: string; targetId?: number; id?: number; username: string; password: string;
+      title: string; approval: string; client?: BrowserClient }
   | { action: 'fill'; origin: string; id: number; mode: FillMode; approval?: string; client?: BrowserClient }
   | { action: 'associate'; origin: string; id: number; approval: string; client?: BrowserClient };
 
@@ -24,6 +29,8 @@ export type VaultReply =
   | { connected: true; locked: boolean; pairingId?: string }
   | { accounts: Account[]; pairingId?: string; more?: boolean }
   | { fields: Fields; association?: string }
+  | { draft: SaveDraft }
+  | { saved: 'created' | 'updated' | 'unchanged'; id: number }
   | { associated: true }
   | { error: string; pairingId?: string };
 

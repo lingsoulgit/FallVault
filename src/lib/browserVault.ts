@@ -29,14 +29,25 @@ export class BrowserApprovals {
     return key;
   }
 
-  take(key: string, scope: string) {
+  matches(key: string, scope: string) {
     const value = this.pending.get(key);
-    if (!value || value.scope !== scope || Date.now() >= value.expires) return false;
-    return this.pending.delete(key);
+    return !!value && value.scope === scope && Date.now() < value.expires;
+  }
+
+  take(key: string, scope: string) {
+    return this.matches(key, scope) && this.pending.delete(key);
   }
 }
 
+export type CredentialChange =
+  | { kind: 'create'; title: string; website: string; username: string; password: string; last_id: number }
+  | { kind: 'update'; id: number; title: string; website: string; browser_sites: string;
+      username: string; before: string; password: string; history: string | null };
+
 interface Vault {
+  salt: () => Promise<string | null>;
+  encrypt: (value: string) => Promise<string>;
+  commit: (change: CredentialChange, salt: string) => Promise<number | null | 'editing'>;
   approvals: BrowserApprovals;
   pairing: string;
   execute: (sql: string, params: (string | number)[]) => Promise<{ rowsAffected: number }>;
@@ -44,6 +55,83 @@ interface Vault {
   select: (sql: string, params: number[]) => Promise<Row[]>;
   decrypt: (value: string) => Promise<string>;
   unlocked: () => boolean;
+}
+
+// Only the manual editor can request a write. Bind the confirmation to the displayed
+// accounts, including their password revisions, without keeping a copy of the fields.
+async function manualSave(req: Extract<VaultRequest, { action: 'prepareSave' | 'save' }>, vault: Vault,
+  fillScope: (row: Row) => string): Promise<VaultReply> {
+  const { targetId, origin } = req;
+  const mismatch = { error: 'mismatch' };
+  const invalid = { error: 'invalid' };
+  const locked = { error: 'locked' };
+  if (!vault.pairing || (targetId !== undefined && (!Number.isSafeInteger(targetId) || targetId < 1))) return invalid;
+  if (req.action === 'save' && (
+    typeof req.approval !== 'string' || typeof req.username !== 'string' || typeof req.title !== 'string' ||
+    typeof req.password !== 'string' || !req.password || req.password.length > 1024 ||
+    (req.id !== undefined && (!Number.isSafeInteger(req.id) || req.id < 1)) ||
+    (targetId !== undefined && req.id !== targetId))) return invalid;
+
+  const salt = await vault.salt();
+  if (!salt || !vault.unlocked()) return locked;
+  const exact = (row: Row) => {
+    if (httpsOrigin(row.website) === origin) return true;
+    try { return readSites(row.browser_sites).includes(origin); } catch { return false; }
+  };
+  // Filter by site before loading any encrypted credentials. A card already has an explicit ID.
+  const sites = targetId ? [] : await vault.select(
+    'SELECT id, website, browser_sites FROM entries WHERE deleted_at IS NULL ORDER BY id', []);
+  if (!vault.unlocked()) return locked;
+  const ids = targetId ? [targetId] : sites.filter(exact).map(row => row.id);
+  if (ids.length > 512) return { error: 'large' };
+  const selected = ids.length ? await vault.select(
+    'SELECT id, title, website, browser_sites, username, password FROM entries WHERE deleted_at IS NULL ' +
+    'AND id IN (' + ids.map(() => '?').join(',') + ') ORDER BY id', ids) : [];
+  if (selected.length !== ids.length || (!targetId && !selected.every(exact))) return mismatch;
+  if (targetId) {
+    const row = selected[0];
+    if (!row || (req.action === 'prepareSave' && !exact(row) &&
+        !vault.approvals.matches(req.candidate || '', fillScope(row)))) return mismatch;
+  }
+  const snapshot = JSON.stringify([vault.pairing, origin, targetId, salt, selected.map(row =>
+    [row.id, row.title, row.website, row.browser_sites, row.username, row.password])]);
+  const scope = 'save:' + new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(snapshot))).join('.');
+  if (!vault.unlocked()) return locked;
+  if (req.action === 'save' && !vault.approvals.take(req.approval, scope)) return mismatch;
+  const choices = [];
+  for (const row of selected) {
+    const username = row.username ? await vault.decrypt(row.username) : '';
+    if (!vault.unlocked()) return locked;
+    choices.push({ id: row.id, title: row.title, username, website: httpsOrigin(row.website) });
+  }
+  if (req.action === 'prepareSave') {
+    return { draft: { choices, approval: vault.approvals.issue(scope) } };
+  }
+
+  let change: CredentialChange;
+  if (req.id !== undefined) {
+    const index = choices.findIndex(c => c.id === req.id && c.username === req.username);
+    if (index < 0) return mismatch;
+    const { id, title, website, browser_sites, username, password: before } = selected[index];
+    if (typeof before !== 'string') return mismatch;
+    const old = before ? await vault.decrypt(before) : '';
+    if (!vault.unlocked()) return locked;
+    if (old === req.password) return { saved: 'unchanged', id };
+    change = { kind: 'update', id, title, website, browser_sites, username, before,
+      password: await vault.encrypt(req.password), history: old ? await vault.encrypt(old) : null };
+  } else {
+    const username = req.username.trim();
+    const title = req.title.trim();
+    if (!username || !title || username.length > 256 || title.length > 256) return invalid;
+    if (choices.some(c => c.username.trim() === username)) return mismatch;
+    change = { kind: 'create', title, website: origin, username: await vault.encrypt(username),
+      password: await vault.encrypt(req.password), last_id: sites[sites.length - 1]?.id ?? 0 };
+  }
+  if (!vault.unlocked()) return locked;
+  const id = await vault.commit(change, salt);
+  if (id === 'editing') return { error: 'editing' };
+  if (!id) return mismatch;
+  return { saved: change.kind === 'create' ? 'created' : 'updated', id };
 }
 
 export async function browserRequest(req: VaultRequest, vault: Vault): Promise<VaultReply> {
@@ -59,6 +147,9 @@ export async function browserRequest(req: VaultRequest, vault: Vault): Promise<V
     vault.pairing, purpose, req.origin, row.id, row.title, row.website, row.browser_sites, row.username,
   ]);
   try {
+    if (req.action === 'prepareSave' || req.action === 'save') {
+      return await manualSave(req, vault, row => scope(row, 'fill'));
+    }
     if (req.action === 'list' || req.action === 'search') {
       const search = req.action === 'search';
       const query = search && typeof req.query === 'string' ? req.query.trim().toLowerCase() : '';

@@ -31,6 +31,17 @@ export async function assertCurrentPage(page: Page) {
       (await currentPage(active)).documentId !== page.documentId) throw new Error('changed');
 }
 
+export async function captureLogin(page: Page) {
+  const { tabId, documentId, origin } = page;
+  const [injection] = await chrome.scripting.executeScript({
+    target: { tabId, documentIds: [documentId] }, func: pageForm, args: [origin, 'capture'],
+  }).catch(() => { throw new Error('changed'); });
+  if (injection?.frameId !== 0 || injection.documentId !== documentId || !injection.result?.captured) {
+    throw new Error('changed');
+  }
+  return injection.result.captured;
+}
+
 export async function fill(page: Page, token: string, id: number, mode: FillMode,
   approval?: string) {
   const { tabId, documentId, origin } = page;

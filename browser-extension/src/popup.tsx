@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowRight, CheckCircle2, Globe2, KeyRound, Link2Off, RotateCw, Search, ShieldCheck } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Globe2, KeyRound, Link2Off, RotateCw, Save, Search, ShieldCheck } from 'lucide-react';
 import type { Account, FillMode } from '../../shared/browser';
 import { connect, probe, send } from './connection';
-import { assertCurrentPage, currentPage, currentTab, fill, type Page } from './vault';
+import { CredentialEditor, type Editor } from './CredentialEditor';
+import { assertCurrentPage, captureLogin, currentPage, currentTab, fill, type Page } from './vault';
 
 const messages: Record<string, string> = {
   unsupported: '请在 HTTPS 登录页面打开插件',
@@ -17,6 +18,9 @@ const messages: Record<string, string> = {
   changed: '页面或输入框已变化，请刷新',
   large: '匹配结果过多',
   failed: '无法获取登录信息，请检查桌面端',
+  incompatible: '请先更新 FallVault 桌面端，再保存账号',
+  write: '无法保存，请检查桌面端后重试',
+  editing: '该账号正在桌面端编辑，请关闭编辑窗口后重试',
 };
 
 function matchPriority({ candidate }: Account) {
@@ -38,9 +42,11 @@ function Popup() {
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [more, setMore] = useState(false);
+  const [editor, setEditor] = useState<Editor>();
   const [confirm, setConfirm] = useState<{ account: Account; mode: FillMode }>();
 
   function report(e: unknown) {
+    setEditor(undefined);
     const code = e instanceof Error ? e.message : '';
     if (code === 'unpaired') {
       setPaired(false);
@@ -52,10 +58,11 @@ function Popup() {
     setError(messages[code] || messages.failed);
   }
 
-  async function load(code?: string) {
+  async function load(code?: string, notice = '') {
+    setEditor(undefined);
     setBusy(true);
     setError('');
-    setDone('');
+    setDone(notice);
     setAccounts([]);
     setConfirm(undefined);
     setQuery('');
@@ -109,6 +116,35 @@ function Popup() {
   }
 
   useEffect(() => { void load(); }, []);
+
+  function writeFailure(error: unknown) {
+    const code = error instanceof Error ? error.message : '';
+    report(new Error(code === 'invalid' ? 'incompatible' : code !== 'failed' && messages[code] ? code : 'write'));
+  }
+
+  async function edit(account?: Account) {
+    if (busy || !page) return;
+    setBusy(true);
+    setDone('');
+    try {
+      const { token } = await chrome.storage.local.get('token');
+      await assertCurrentPage(page);
+      const reply = await send(token, { action: 'prepareSave', origin: page.origin,
+        targetId: account?.id, candidate: account?.candidate?.approval });
+      if (!('draft' in reply)) throw new Error('incompatible');
+      const target = reply.draft.choices[0];
+      if (account && (target?.id !== account.id || target.username !== account.username || target.title !== account.title)) {
+        throw new Error('mismatch');
+      }
+      await assertCurrentPage(page);
+      const captured = account ? undefined : await captureLogin(page);
+      setEditor({ draft: reply.draft, targetId: account?.id, captured });
+    } catch (error) {
+      writeFailure(error);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function searchAccounts() {
     if (!page || busy || !query.trim()) return;
@@ -176,9 +212,13 @@ function Popup() {
         <button title="刷新" aria-label="刷新" disabled={busy} onClick={() => void load()}><RotateCw size={16} /></button>
       </div>
     </header>
-    {page && <div className="site"><Globe2 size={15} /><bdi>{page.origin.slice(8)}</bdi></div>}
+    {page && <div className="site"><Globe2 size={15} /><bdi>{page.origin.slice(8)}</bdi>
+      {paired && !error && !confirm && !editor && <button className="save-account" disabled={busy} onClick={() => void edit()}>
+        <Save size={14} />保存账号
+      </button>}
+    </div>}
     {error && <p role="alert">{error}</p>}
-    {busy && !accounts.length && <p role="status">正在连接…</p>}
+    {busy && !editor && !accounts.length && <p role="status">正在连接…</p>}
     {!busy && !paired && (!error || error === messages.unpaired) && <form onSubmit={e => { e.preventDefault(); void load(input.trim()); }}>
       <h1>连接桌面端</h1>
       <p>在 FallVault 桌面端的左侧栏打开【浏览器插件】，点击“新增配对码”，再将配对码粘贴到下方。</p>
@@ -186,6 +226,9 @@ function Popup() {
         value={input} onChange={e => setInput(e.target.value)} />
       <button className="primary" disabled={!/^[0-9a-f]{32}$/.test(input.trim())}>配对 <ArrowRight size={15} /></button>
     </form>}
+    {editor && page && <CredentialEditor page={page} editor={editor} busy={busy} setBusy={setBusy}
+      cancel={() => setEditor(undefined)} fail={writeFailure} finish={message => load(undefined, message)} />}
+    {!editor && <>
     {paired && page && !error && !confirm && <form className="lookup" onSubmit={e => { e.preventDefault(); void searchAccounts(); }}>
       <input type="search" placeholder="搜索标题、用户名或网址" aria-label="搜索账号" autoComplete="off"
         maxLength={128} value={query} disabled={busy} onChange={e => setQuery(e.target.value)} />
@@ -204,13 +247,14 @@ function Popup() {
       <button className="primary" disabled={busy} onClick={() => void choose(confirm.account, confirm.mode, true)}>确认填写并关联</button>
       <button disabled={busy} onClick={() => setConfirm(undefined)}>取消</button>
     </article>}
-    {!!accounts.length && !login && !otp && <p>没有找到可填写的登录框或验证码框</p>}
+    {!!accounts.length && !login && !otp && !done && <p>没有找到可填写的登录框或验证码框</p>}
     {done && <div className="done" role="status"><CheckCircle2 size={16} />{done}</div>}
     {!confirm && <section>
       {accounts.map(a => <article key={a.id}>
         <div className="identity">
           <strong><bdi>{a.title || a.username || '未命名账号'}</bdi></strong>
           {a.id === recent && <small>刚刚使用</small>}
+          <button className="edit-password" disabled={busy} onClick={() => void edit(a)}>更新密码</button>
         </div>
         {a.title && a.username && <bdi className="username">{a.username}</bdi>}
         {a.candidate && <div className="candidate">
@@ -228,6 +272,7 @@ function Popup() {
         </div>
       </article>)}
     </section>}
+    </>}
   </main>;
 }
 

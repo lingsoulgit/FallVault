@@ -41,3 +41,18 @@ form button { width: 100%; margin-top: 10px; }
 .confirmation p { color: #dde5ef; overflow-wrap: anywhere; }
 .confirmation button { margin-top: 8px; width: 100%; }
 .confirmation .destination { font-weight: 600; }
+.save-account, .edit-password { margin-left: auto; flex: none; font-size: 12px; padding: 5px 7px; }
+.save-account { color: #a6e9dc; background: #90e2d014; gap: 5px; }
+.edit-password { color: #bed1e3; margin-block: -4px; }
+.identity strong, .site bdi { min-width: 0; }
+.editor h1 { margin: 0 0 12px; }
+.editor label { display: block; margin: 10px 0 4px; color: #becbd9; font-size: 13px; }
+.editor input, .editor select { color: #eef4ff; font-size: 14px; }
+.editor label input, .editor select { margin-top: 4px; }
+.editor select { width: 100%; padding: 10px; border: 1px solid #35465a; background: #0e151d; border-radius: 9px; }
+.target { margin: 10px 0; overflow-wrap: anywhere; }
+.secret { position: relative; }
+.secret input { padding-right: 42px; }
+.secret button { position: absolute; inset: 3px 3px 3px auto; }
+.editor .actions { justify-content: flex-end; }
+.editor .primary { flex: none; padding-inline: 16px; }
