@@ -5,9 +5,9 @@ import { initializeIconStore } from './iconStore';
 // 备份密码通过 PBKDF2(15万次) 派生密钥 → 随机 data key 加密数据 → data key 抛加密存文件头
 import Database from '@tauri-apps/plugin-sql';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
-import { getMasterKey, encryptField, decryptField, isEncryptedField, metaGet, metaSet, decryptAttachment, encryptAttachment } from './crypto';
-import { buildSnapshot, restoreSnapshot, backupRoot } from './snapshotBackup';
-import { writeTextFile } from './rustFs';
+import { getMasterKey, encryptField, decryptField, isEncryptedField, decryptAttachment, encryptAttachment } from './crypto';
+import { buildSnapshot, restoreSnapshot, backupRoot, prepareBackupTables, type Tables } from './snapshotBackup';
+import { mkdirAll, readFileBytes, removePath, writeFileBytes, writeTextFile } from './rustFs';
 import { getDbPath } from './dbPath';
 import { markVaultChanged } from './vaultChange';
 
@@ -56,6 +56,7 @@ interface BackupData {
   tags: { id: number; name: string; color: string }[];
   entries: {
     id: number;
+    space_id?: number;
     title: string;
     username: string;
     password: string;
@@ -142,7 +143,7 @@ async function decryptBackupContent(password: string, text: string): Promise<Bac
   } catch {
     throw new Error('不是有效的 FallVault 备份文件');
   }
-  if (!header.fvault || !header.salt || !header.wrapped_iv || !header.wrapped_ct || !header.body_iv || !header.body_ct) {
+  if (![1, 2].includes(header.fvault) || !header.salt || !header.wrapped_iv || !header.wrapped_ct || !header.body_iv || !header.body_ct) {
     throw new Error('备份文件格式不正确');
   }
 
@@ -174,6 +175,7 @@ async function decryptBackupContent(password: string, text: string): Promise<Bac
 export type RecoverableEntryField = 'username' | 'password' | 'notes' | 'totp_secret' | 'custom_fields';
 
 export interface EntryRecoveryIssue {
+  spaceId: number;
   entryId: number;
   title: string;
   website: string;
@@ -181,6 +183,7 @@ export interface EntryRecoveryIssue {
 }
 
 export interface EntryRecoveryPreview {
+  spaceId: number;
   backupName: string;
   backupTime: string;
   entryId: number;
@@ -199,12 +202,13 @@ function inspectBackupDataForEntryRecovery(
   backupName: string,
   backupTime: string,
 ): EntryRecoveryPreview | null {
-  let entry = data.entries.find((item) =>
+  const candidates = data.entries.filter(item => (item.space_id ?? 1) === issue.spaceId);
+  let entry = candidates.find((item) =>
     Number(item.id) === issue.entryId &&
     (item.title === issue.title || (!!issue.website && item.website === issue.website))
   );
   if (!entry) {
-    const matches = data.entries.filter((item) =>
+    const matches = candidates.filter((item) =>
       item.title === issue.title && item.website === issue.website
     );
     if (matches.length !== 1) return null;
@@ -225,7 +229,7 @@ function inspectBackupDataForEntryRecovery(
     fields.push(field);
   }
   if (!fields.length) return null;
-  return { backupName, backupTime, entryId: issue.entryId, title: issue.title, fields, values };
+  return { backupName, backupTime, spaceId: issue.spaceId, entryId: issue.entryId, title: issue.title, fields, values };
 }
 
 // Read one encrypted backup without importing it, and return only the fields
@@ -267,6 +271,7 @@ export async function applyEntryRecoveries(previews: EntryRecoveryPreview[]): Pr
   const entries: {
     id: number;
     title: string;
+    space_id: number;
     before: (string | null)[];
     after: (string | null)[];
   }[] = [];
@@ -274,11 +279,11 @@ export async function applyEntryRecoveries(previews: EntryRecoveryPreview[]): Pr
 
   for (const preview of previews) {
     const rows: any[] = await d.select(
-      'SELECT id, title, username, password, notes, totp_secret, custom_fields FROM entries WHERE id = ?',
+      'SELECT id, space_id, title, username, password, notes, totp_secret, custom_fields FROM entries WHERE id = ?',
       [preview.entryId],
     );
     const row = rows[0];
-    if (!row || row.title !== preview.title) throw new Error(`账号“${preview.title}”已发生变化，请重新检查`);
+    if (!row || row.space_id !== preview.spaceId || row.title !== preview.title) throw new Error(`账号“${preview.title}”已发生变化，请重新检查`);
     const before = RECOVERABLE_ENTRY_FIELDS.map((field) => row[field] ?? null);
     const after = [...before];
     let entryFields = 0;
@@ -299,7 +304,7 @@ export async function applyEntryRecoveries(previews: EntryRecoveryPreview[]): Pr
     }
     if (!entryFields) throw new Error(`账号“${preview.title}”的异常字段已变化，请重新执行完整性检查`);
     recoveredFields += entryFields;
-    entries.push({ id: preview.entryId, title: preview.title, before, after });
+    entries.push({ id: preview.entryId, space_id: preview.spaceId, title: preview.title, before, after });
   }
 
   await tauriInvoke('commit_entry_recovery', { db: dbPath, data: { entries } });
@@ -311,131 +316,172 @@ export async function applyEntryRecovery(preview: EntryRecoveryPreview): Promise
   return applyEntryRecoveries([preview]);
 }
 
+// Reserve all source IDs before resolving collisions, so a remapped row
+// cannot consume the original ID of a later row.
+function allocateIds(existing: Tables[string], incoming: { id: number }[]) {
+  const used = new Set(existing.map(row => row.id));
+  let next = 1;
+  for (const id of used) next = Math.max(next, id + 1);
+  for (const row of incoming) next = Math.max(next, row.id + 1);
+  return (preferred?: number) => {
+    const id = preferred !== undefined && !used.has(preferred) ? preferred : next++;
+    if (!Number.isSafeInteger(id)) throw new Error('无法分配备份 ID');
+    used.add(id);
+    return id;
+  };
+}
+
 async function applyBackupContent(password: string, text: string): Promise<RestoreResult> {
   const data = await decryptBackupContent(password, text);
+  if ('tables' in data || 'spaces' in data) throw new Error('旧版备份格式无效');
+  const source: Tables = {
+    folders: data.folders, tags: data.tags, entries: data.entries,
+    entry_tags: data.entries.flatMap(e => e.tag_ids.map(tag_id => ({ entry_id: e.id, tag_id }))),
+    attachments: [], password_history: [], app_metadata: [], fly_meta: [],
+  };
+  prepareBackupTables(source, true);
+  const masterKey = getMasterKey();
+  if (!masterKey) throw new Error('vault locked');
+  const db = await getDbPath();
+  const before = await tauriInvoke<Tables>('read_backup_snapshot', { db });
+  const added: Tables = {
+    spaces: [], folders: [], tags: [], entries: [], entry_tags: [],
+    attachments: [], password_history: [], app_metadata: [], fly_meta: [],
+  };
+  // v1 has no creation time for folders, tags or attachments.
+  const created_at = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' });
 
-  // Legacy backups did not carry the source salt/key. Verify all encrypted
-  // attachments BEFORE changing the database; never import unreadable bytes.
-  const portableAttachments = new Map<string, Uint8Array>();
+  // Keep local iOS data on a merge, including when the incoming list is empty.
+  if (Array.isArray(data.bankCards) && data.bankCards.length) {
+    const key = 'ios_bank_cards';
+    const cards: unknown[] = JSON.parse(before.fly_meta.find(row => row.key === key)?.value ?? '[]');
+    const known = new Set(cards.map(card => JSON.stringify(card)));
+    const extra = data.bankCards.filter(card => !known.has(JSON.stringify(card)));
+    if (extra.length) added.fly_meta.push({ key, value: JSON.stringify([...cards, ...extra]) });
+  }
+
+  if (data.iosExtras) {
+    const key = 'ios_extras';
+    const local = JSON.parse(before.fly_meta.find(row => row.key === key)?.value ?? '{}');
+    for (const [name, value] of Object.entries(data.iosExtras)) {
+      if (Object.prototype.hasOwnProperty.call(local, name) && JSON.stringify(local[name]) !== JSON.stringify(value)) {
+        throw new Error('旧版备份与本机的 iOS 附加数据冲突，未覆盖任何数据');
+      }
+    }
+    const value = JSON.stringify({ ...local, ...data.iosExtras });
+    if (value !== JSON.stringify(local)) added.fly_meta.push({ key, value });
+  }
+
+  const folderIds = new Map<number, number>();
+  const folderId = allocateIds(before.folders, data.folders);
+  const available = before.folders.filter(f => f.space_id === 1);
+  for (const f of data.folders) {
+    const parent_id = f.parent_id === null ? null : folderIds.get(f.parent_id)!;
+    const match = available.findIndex(row => row.parent_id === parent_id && row.name === f.name && (row.icon || '') === (f.icon || ''));
+    if (match >= 0) {
+      folderIds.set(f.id, available.splice(match, 1)[0].id);
+    } else {
+      const id = folderId(f.id);
+      folderIds.set(f.id, id);
+      added.folders.push({ id, space_id: 1, name: f.name, icon: f.icon || '', parent_id, sort_order: 0, created_at });
+    }
+  }
+  const tagIds = new Map<number, number>();
+  const tagId = allocateIds(before.tags, data.tags);
+  for (const t of data.tags) {
+    const match = before.tags.find(row => row.space_id === 1 && row.name === t.name);
+    const id = match?.id ?? tagId(t.id);
+    tagIds.set(t.id, id);
+    if (!match) added.tags.push({ id, space_id: 1, name: t.name, color: t.color || '#7DD3C0', sort_order: 0, created_at });
+  }
+
+  // v1 carried ciphertext without the source salt. Authenticate every file
+  // before staging anything. Some exporters recorded ciphertext length as size.
+  const plainFiles = new Map<string, Uint8Array>();
   for (const e of data.entries) for (const att of e.attachments || []) {
     try {
-      const plain = await decryptAttachment(unb64(att.data_b64));
-      portableAttachments.set(att.data_b64, (await encryptAttachment(plain)).encrypted);
+      plainFiles.set(att.data_b64, await decryptAttachment(unb64(att.data_b64)));
     } catch {
       throw new Error('旧版备份的附件缺少原保险库密钥，无法在此电脑完整恢复。请在原电脑解锁后重新生成新版完整备份。');
     }
   }
-
-  const d = await Database.load(await getDbPath());
-  const masterKey = getMasterKey();
-  if (!masterKey) throw new Error('vault locked');
-
-  // iOS 透传数据：备份里带了就存下来（桌面版不显示卡片界面，但下次导出会原样回传，
-  // 保证 iOS → PC → iOS 往返不丢卡片）。备份里没有该字段时保持原样，不清空已有数据。
-  if (Array.isArray((data as BackupData).bankCards)) {
-    try { await metaSet('ios_bank_cards', JSON.stringify((data as BackupData).bankCards)); } catch { /* 忽略 */ }
-  }
-
-  const enc = (v: string) => (v ? encryptField(masterKey as any, v) : '');
-  const dec = async (v: string) => {
-    if (!v) return '';
-    if (!isEncryptedField(v)) return v;
-    try { return await decryptField(masterKey as any, v); } catch { return ''; }
-  };
-
-  // 3. 写入分类/标签（避免重复）
-  const folderIdMap = new Map<number, number>();
-  let foldersAdded = 0;
-  for (const f of data.folders) {
-    const exists: any[] = await d.select('SELECT id FROM folders WHERE name = ? AND icon = ?', [f.name, f.icon || '']);
-    if (exists.length > 0) {
-      folderIdMap.set(f.id, Number(exists[0].id));
-    } else {
-      const r = await d.execute('INSERT INTO folders (name, icon, parent_id) VALUES (?, ?, ?)', [f.name, f.icon || '', f.parent_id ?? null]);
-      const newId = Number(r.lastInsertId);
-      folderIdMap.set(f.id, newId);
-      foldersAdded++;
-    }
-  }
-
-  const tagIdMap = new Map<number, number>();
-  let tagsAdded = 0;
-  for (const t of data.tags) {
-    const exists: any[] = await d.select('SELECT id FROM tags WHERE name = ?', [t.name]);
-    if (exists.length > 0) {
-      tagIdMap.set(t.id, Number(exists[0].id));
-    } else {
-      const r = await d.execute('INSERT INTO tags (name, color) VALUES (?, ?)', [t.name, t.color || '#7DD3C0']);
-      const newId = Number(r.lastInsertId);
-      tagIdMap.set(t.id, newId);
-      tagsAdded++;
-    }
-  }
-
-  // 4. 写入条目（标题+账号+网站+密码 明文相同判定重复 → 跳过）
-  // 注意：加密字段使用随机 IV，密文每次不同，必须用明文比对
-  const existing: any[] = await d.select('SELECT id, title, username, password, website FROM entries');
-  const existingPlain = await Promise.all(existing.map(async (e) => ({
-    title: e.title || '',
-    username: await dec(e.username || ''),
-    password: await dec(e.password || ''),
-    website: e.website || '',
-  })));
-  const isDup = (e: any) =>
-    existingPlain.some((x) =>
-      x.title === e.title &&
-      x.username === (e.username || '') &&
-      x.password === (e.password || '') &&
-      x.website === (e.website || '')
-    );
-
-  let newEntries = 0;
-  let skipped = 0;
-  for (const e of data.entries) {
-    if (isDup(e)) {
-      skipped++;
-      continue;
-    }
-    const r = await d.execute(
-      `INSERT INTO entries (title, username, password, totp_secret, website, domain, notes, icon, icon_file, folder_id, is_favorite, created_at, updated_at, custom_fields)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        e.title, await enc(e.username), await enc(e.password), await enc(e.totp_secret),
-        e.website, getWebsiteDomain(e.website || ''), await enc(e.notes),
-        isManagedIcon(e.icon) || /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(e.icon || '') ? '' : e.icon || 'Lock',
-        isManagedIcon(e.icon) || /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(e.icon || '') ? e.icon : '',
-        e.folder_id != null ? (folderIdMap.get(e.folder_id) ?? null) : null,
-        e.is_favorite ? 1 : 0, e.created_at || '', e.updated_at || '',
-        e.custom_fields?.length ? await enc(JSON.stringify(e.custom_fields)) : '',
-      ]
-    );
-    const newEntryId = Number(r.lastInsertId);
-    newEntries++;
-
-    for (const tid of e.tag_ids) {
-      const mapped = tagIdMap.get(tid);
-      if (mapped != null) {
-        await d.execute('INSERT INTO entry_tags (entry_id, tag_id) VALUES (?, ?)', [newEntryId, mapped]);
+  const enc = (value: string) => value ? encryptField(masterKey, value) : '';
+  const dec = (value: string) => isEncryptedField(value) ? decryptField(masterKey, value) : value || '';
+  const entryId = allocateIds(before.entries, data.entries);
+  const attachmentId = allocateIds(before.attachments, []);
+  const candidates = before.entries.filter(row => row.space_id === 1 && row.deleted_at == null);
+  const staged: string[] = [];
+  let directory: string | undefined;
+  let changed = false;
+  try {
+    for (const e of data.entries) {
+      const folder_id = e.folder_id === null ? null : folderIds.get(e.folder_id)!;
+      const tags = e.tag_ids.map(tid => tagIds.get(tid)!);
+      const custom = e.custom_fields?.length ? JSON.stringify(e.custom_fields) : '';
+      const files = e.attachments || [];
+      // Never skip a distinct account, a different folder, or additional data.
+      let duplicate = false;
+      for (const row of candidates) {
+        if (row.title !== e.title || row.folder_id !== folder_id || (row.website || '') !== (e.website || '') ||
+            !!row.is_favorite !== !!e.is_favorite) continue;
+        const links = before.entry_tags.filter(link => link.entry_id === row.id);
+        const attachments = before.attachments.filter(a => a.entry_id === row.id);
+        if (tags.length !== links.length || !links.every(link => tags.includes(link.tag_id)) || files.length !== attachments.length) continue;
+        try {
+          if (await dec(row.username) !== (e.username || '') || await dec(row.password) !== (e.password || '') ||
+              await dec(row.notes) !== (e.notes || '') || await dec(row.totp_secret) !== (e.totp_secret || '') ||
+              (await dec(row.custom_fields) || '[]') !== (custom || '[]')) continue;
+          for (const file of files) {
+            const match = attachments.findIndex(a => a.file_name === file.name);
+            if (match < 0) break;
+            const bytes = await decryptAttachment(await readFileBytes(attachments[match].file_path));
+            const plain = plainFiles.get(file.data_b64)!;
+            if (bytes.length !== plain.length || !bytes.every((byte, i) => byte === plain[i])) break;
+            attachments.splice(match, 1);
+          }
+          if (attachments.length) continue;
+        } catch { continue; } // Unreadable target data is never a match.
+        candidates.splice(candidates.indexOf(row), 1);
+        duplicate = true;
+        break;
+      }
+      if (duplicate) continue;
+      const id = entryId(e.id);
+      const localIcon = isManagedIcon(e.icon) || /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(e.icon || '');
+      added.entries.push({
+        id, space_id: 1, folder_id, title: e.title, username: await enc(e.username), password: await enc(e.password),
+        totp_secret: await enc(e.totp_secret), notes: await enc(e.notes), custom_fields: await enc(custom),
+        website: e.website || '', domain: getWebsiteDomain(e.website || ''), browser_sites: '[]',
+        icon: localIcon ? '' : e.icon || 'Lock', icon_file: localIcon ? e.icon : '',
+        is_favorite: e.is_favorite ? 1 : 0, created_at: e.created_at || '', updated_at: e.updated_at || '',
+        sort_order: 0, deleted_at: null,
+      });
+      for (const tag_id of tags) added.entry_tags.push({ entry_id: id, tag_id });
+      for (const att of files) {
+        if (!directory) {
+          const { getDataDir } = await import('./backupManager');
+          directory = `${await getDataDir()}/attachments`;
+          await mkdirAll(directory);
+        }
+        const file_path = `${directory}/att_${crypto.randomUUID()}.fa`;
+        const bytes = plainFiles.get(att.data_b64)!;
+        staged.push(file_path);
+        await writeFileBytes(file_path, (await encryptAttachment(bytes)).encrypted);
+        added.attachments.push({ id: attachmentId(), entry_id: id, file_name: att.name, file_path, file_size: bytes.length, created_at });
       }
     }
-
-    // 附件恢复
-    if (e.attachments && e.attachments.length > 0) {
-      const { getAttachmentsDir } = await import('@/lib/mediaPaths');
-      const { writeFileBytes } = await import('@/lib/rustFs');
-      const attDir = await getAttachmentsDir();
-      for (const att of e.attachments) {
-        const destPath = `${attDir}\\att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${att.name.replace(/[\\/:*?"<>|]/g, '_')}`;
-        await writeFileBytes(destPath, portableAttachments.get(att.data_b64)!);
-        await d.execute(
-          'INSERT INTO attachments (entry_id, file_name, file_path, file_size) VALUES (?, ?, ?, ?)',
-          [newEntryId, att.name, destPath, att.size]
-        );
-      }
+    if (getMasterKey() !== masterKey) throw new Error('保险库已锁定或主密码发生变化，未恢复任何账号');
+    changed = Object.values(added).some(rows => rows.length);
+    if (changed) {
+      await tauriInvoke('commit_backup_restore', { db, before, data: added, merge: true });
     }
+  } catch (error) {
+    for (const path of staged) await removePath(path).catch(() => {});
+    throw error;
   }
 
-  if (foldersAdded > 0 || tagsAdded > 0 || newEntries > 0) markVaultChanged();
+  if (changed) markVaultChanged();
   await initializeIconStore().catch((error) => console.warn('Imported icon initialization deferred:', error));
-  return { entries: data.entries.length, folders: data.folders.length, tags: data.tags.length, newEntries, skippedEntries: skipped };
+  return { entries: data.entries.length, folders: data.folders.length, tags: data.tags.length,
+    newEntries: added.entries.length, skippedEntries: data.entries.length - added.entries.length };
 }

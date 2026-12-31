@@ -2,11 +2,17 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 use tauri_plugin_sql::{DbInstances, DbPool};
 
+fn default_space_id() -> i64 {
+    1
+}
+
 // The unlocked desktop encrypts new values before invoking this command.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum CredentialChange {
     Create {
+        #[serde(default = "default_space_id")]
+        space_id: i64,
         title: String,
         website: String,
         domain: String,
@@ -15,6 +21,8 @@ pub enum CredentialChange {
         last_id: i64,
     },
     Update {
+        #[serde(default = "default_space_id")]
+        space_id: i64,
         id: i64,
         title: String,
         website: Option<String>,
@@ -34,6 +42,7 @@ async fn commit(
     let mut tx = pool.begin().await?;
     let id = match change {
         CredentialChange::Create {
+            space_id,
             title,
             website,
             domain,
@@ -42,9 +51,12 @@ async fn commit(
             last_id,
         } => {
             let result = sqlx::query(
-                "INSERT INTO entries(title, website, domain, username, password, sort_order)
-                 SELECT ?, ?, ?, ?, ?, (SELECT COALESCE(MIN(sort_order), 0) - 1 FROM entries)
-                 WHERE (SELECT COALESCE(MAX(id), 0) FROM entries WHERE deleted_at IS NULL) = ?
+                "INSERT INTO entries(title, website, domain, username, password, space_id, sort_order)
+                 SELECT ?, ?, ?, ?, ?, s.id,
+                        (SELECT COALESCE(MIN(sort_order), 0) - 1 FROM entries)
+                 FROM spaces s WHERE s.id = ?
+                 AND (SELECT COALESCE(MAX(id), 0) FROM entries
+                      WHERE space_id = s.id AND deleted_at IS NULL) = ?
                  AND (SELECT value FROM fly_meta WHERE key = 'master_salt') = ?",
             )
             .bind(title)
@@ -52,6 +64,7 @@ async fn commit(
             .bind(domain)
             .bind(username)
             .bind(password)
+            .bind(space_id)
             .bind(last_id)
             .bind(salt)
             .execute(&mut *tx)
@@ -62,6 +75,7 @@ async fn commit(
             result.last_insert_rowid()
         }
         CredentialChange::Update {
+            space_id,
             id,
             title,
             website,
@@ -73,12 +87,15 @@ async fn commit(
         } => {
             let result = sqlx::query(
                 "UPDATE entries SET password = ?, updated_at = datetime('now', 'localtime')
-                 WHERE id = ? AND deleted_at IS NULL AND title = ? AND website IS ?
+                 WHERE id = ? AND space_id = ? AND deleted_at IS NULL
+                 AND EXISTS (SELECT 1 FROM spaces WHERE id = entries.space_id)
+                 AND title = ? AND website IS ?
                  AND browser_sites = ? AND username = ? AND password = ?
                  AND (SELECT value FROM fly_meta WHERE key = 'master_salt') = ?",
             )
             .bind(password)
             .bind(id)
+            .bind(space_id)
             .bind(title)
             .bind(website)
             .bind(browser_sites)
@@ -145,7 +162,8 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-            let create = || CredentialChange::Create {
+            let create = |space_id| CredentialChange::Create {
+                space_id,
                 title: "test".into(),
                 website: "https://example.org".into(),
                 domain: "example.org".into(),
@@ -153,16 +171,17 @@ mod tests {
                 password: "first-cipher".into(),
                 last_id: 0,
             };
-            assert_eq!(commit(&pool, "old", create()).await.unwrap(), None);
-            assert_eq!(commit(&pool, "active", create()).await.unwrap(), Some(1));
-            assert_eq!(commit(&pool, "active", create()).await.unwrap(), None);
+            assert_eq!(commit(&pool, "old", create(1)).await.unwrap(), None);
+            assert_eq!(commit(&pool, "active", create(1)).await.unwrap(), Some(1));
+            assert_eq!(commit(&pool, "active", create(1)).await.unwrap(), None);
             sqlx::query(
                 "UPDATE entries SET notes='note', totp_secret='seed', folder_id=1, is_favorite=1",
             )
             .execute(&pool)
             .await
             .unwrap();
-            let update = || CredentialChange::Update {
+            let update = |space_id| CredentialChange::Update {
+                space_id,
                 id: 1,
                 title: "test".into(),
                 website: Some("https://example.org".into()),
@@ -172,15 +191,29 @@ mod tests {
                 password: "new-cipher".into(),
                 history: Some("history-cipher".into()),
             };
+            assert_eq!(commit(&pool, "active", create(2)).await.unwrap(), None);
+            sqlx::query("INSERT INTO spaces(id, name) VALUES(2, 'Work')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(commit(&pool, "active", create(2)).await.unwrap(), Some(2));
+            assert_eq!(commit(&pool, "active", create(2)).await.unwrap(), None);
+            let second: (i64, i64) =
+                sqlx::query_as("SELECT space_id, sort_order FROM entries WHERE id = 2")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(second, (2, -2));
+            assert_eq!(commit(&pool, "active", update(2)).await.unwrap(), None);
             sqlx::query("CREATE TRIGGER fail_history BEFORE INSERT ON password_history BEGIN SELECT RAISE(ABORT, 'test'); END")
                 .execute(&pool).await.unwrap();
-            assert!(commit(&pool, "active", update()).await.is_err());
+            assert!(commit(&pool, "active", update(1)).await.is_err());
             sqlx::query("DROP TRIGGER fail_history")
                 .execute(&pool)
                 .await
                 .unwrap();
-            assert_eq!(commit(&pool, "active", update()).await.unwrap(), Some(1));
-            assert_eq!(commit(&pool, "active", update()).await.unwrap(), None);
+            assert_eq!(commit(&pool, "active", update(1)).await.unwrap(), Some(1));
+            assert_eq!(commit(&pool, "active", update(1)).await.unwrap(), None);
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM entries e JOIN password_history h ON e.id=h.entry_id
                 WHERE password='new-cipher' AND old_password='history-cipher' AND notes='note' AND totp_secret='seed'
                 AND folder_id=1 AND is_favorite=1").fetch_one(&pool).await.unwrap();

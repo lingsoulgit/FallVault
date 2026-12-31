@@ -12,18 +12,94 @@ import { getIconsDir } from './mediaPaths';
 import { prepareIconBytes, collectUnusedIcons, initializeIconStore, type PreparedIcon } from './iconStore';
 
 type Row = Record<string, any>;
-type Tables = Record<string, Row[]>;
+export type Tables = Record<string, Row[]>;
 interface Snapshot {
   app: 'FallVault';
   version: string;
   exportedAt: string;
   objects: string[];
+  spaces?: Row[];
   folders: Row[];
   tags: Row[];
   entries: Row[];
   tables: Tables;
   files: { source: string; kind: 'attachment' | 'media'; content: FileRef }[];
   settings: Partial<AppSettings>;
+}
+
+// Only formats that predate spaces may infer membership. A damaged modern
+// snapshot must never be flattened into the default space.
+export function prepareBackupTables(tables: Tables, legacy: boolean): void {
+  for (const table of ['folders', 'tags', 'entries', 'entry_tags', 'attachments', 'password_history', 'app_metadata', 'fly_meta']) {
+    if (!Array.isArray(tables[table])) throw new Error(`备份缺少 ${table}`);
+  }
+  if (legacy && tables.spaces === undefined) {
+    tables.spaces = [{ id: 1, name: '默认空间', icon: 'Layers', color: '#7DD3C0', sort_order: 0 }];
+    for (const table of ['folders', 'tags', 'entries']) for (const row of tables[table]) {
+      if (row.space_id === undefined) row.space_id = 1;
+    }
+  }
+  const index = (table: string) => {
+    const rows = new Map<number, Row>();
+    if (!Array.isArray(tables[table])) throw new Error(`备份缺少 ${table}`);
+    for (const row of tables[table]) {
+      if (!Number.isSafeInteger(row?.id) || row.id < 1 || rows.has(row.id)) throw new Error(`备份 ${table} 的 ID 无效或重复`);
+      rows.set(row.id, row);
+    }
+    return rows;
+  };
+  const spaces = index('spaces');
+  if (!spaces.has(1)) throw new Error('备份缺少默认空间');
+  const names = new Set<string>();
+  for (const space of spaces.values()) {
+    if (typeof space.name !== 'string' || !space.name.trim() || names.has(space.name) ||
+        typeof space.icon !== 'string' || typeof space.color !== 'string' || !Number.isSafeInteger(space.sort_order)) {
+      throw new Error('备份空间信息无效或名称重复');
+    }
+    names.add(space.name);
+  }
+  const folders = index('folders'), tags = index('tags'), entries = index('entries');
+  for (const rows of [folders, tags, entries]) for (const row of rows.values()) {
+    if (!spaces.has(row.space_id)) throw new Error('备份引用的空间不存在');
+  }
+  const depths = new Map<number, number>();
+  for (const folder of folders.values()) {
+    const path = new Set([folder.id]);
+    let parent = folder.parent_id;
+    while (parent !== null) {
+      const row = folders.get(parent);
+      if (!row || row.space_id !== folder.space_id) throw new Error('上级文件夹不存在或跨空间');
+      if (path.has(parent)) throw new Error('文件夹存在循环');
+      path.add(parent);
+      if (!legacy && path.size > 3) throw new Error('文件夹超过三级');
+      parent = row.parent_id;
+    }
+    // Match the database migration for old imports with deeper paths.
+    if (path.size > 3) folder.parent_id = [...path][path.size - 2];
+    depths.set(folder.id, Math.min(path.size, 3));
+  }
+  tables.folders.sort((a, b) => depths.get(a.id)! - depths.get(b.id)!);
+  const tagNames = new Set<string>();
+  for (const tag of tags.values()) {
+    const key = JSON.stringify([tag.space_id, tag.name]);
+    if (tagNames.has(key)) throw new Error('空间内标签名称重复');
+    tagNames.add(key);
+  }
+  for (const entry of entries.values()) {
+    if (entry.folder_id !== null && folders.get(entry.folder_id)?.space_id !== entry.space_id) {
+      throw new Error('账号分类不存在或跨空间');
+    }
+  }
+  const links = new Set<string>();
+  for (const link of tables.entry_tags) {
+    const entry = entries.get(link.entry_id);
+    const key = `${link.entry_id}:${link.tag_id}`;
+    if (!entry || tags.get(link.tag_id)?.space_id !== entry.space_id || links.has(key)) throw new Error('账号标签关联无效、跨空间或重复');
+    links.add(key);
+  }
+  for (const table of ['attachments', 'password_history']) for (const row of index(table).values()) {
+    if (!entries.has(row.entry_id)) throw new Error(`备份 ${table} 引用的账号不存在`);
+  }
 }
 
 export function backupRoot(path: string): string {
@@ -55,6 +131,7 @@ async function build(password: string, root: string, includeAttachments: boolean
   const db = await getDbPath();
   const raw = await invoke<Tables>('read_backup_snapshot', { db });
   const tables: Tables = JSON.parse(JSON.stringify(raw));
+  prepareBackupTables(tables, false);
   // Transactional settings handoff markers are local crash-recovery state.
   tables.app_metadata = tables.app_metadata.filter(row => row.key !== 'restore_settings_pending' && !row.key.startsWith('icon_recovery:'));
   const settings: Partial<AppSettings> = JSON.parse(JSON.stringify(useAppStore.getState().settings));
@@ -102,8 +179,8 @@ async function build(password: string, root: string, includeAttachments: boolean
   tables.fly_meta = tables.fly_meta.filter(row => ['ios_bank_cards', 'ios_extras'].includes(row.key));
   const objects = [...new Set(files.flatMap(file => file.content.chunks.map(c => c.id)))].sort();
   const data: Snapshot = {
-    app: 'FallVault', version: '3', exportedAt: new Date().toISOString(), objects,
-    folders: tables.folders, tags: tables.tags,
+    app: 'FallVault', version: '4', exportedAt: new Date().toISOString(), objects,
+    spaces: tables.spaces, folders: tables.folders, tags: tables.tags,
     // Keep the account preview used by the recovery/inspection tools compatible.
     entries: tables.entries.map(e => ({ ...e, tag_ids: tables.entry_tags.filter(t => t.entry_id === e.id).map(t => t.tag_id) })),
     tables, files, settings,
@@ -119,14 +196,15 @@ export async function restoreSnapshot(password: string, text: string, root: stri
   const key = getMasterKey();
   if (!key) throw new Error('保险库未解锁');
   const data = await openSnapshot<Snapshot>(text, password);
-  if (data.app !== 'FallVault' || !['2','3'].includes(data.version) || !data.tables || !Array.isArray(data.files)) throw new Error('完整快照格式无效');
+  if (data.app !== 'FallVault' || !['2','3','4'].includes(data.version) || !data.tables || !Array.isArray(data.files)) throw new Error('完整快照格式无效');
   const db = await getDbPath();
   const before = await invoke<Tables>('read_backup_snapshot', { db });
   const tables = data.tables;
+  prepareBackupTables(tables, data.version !== '4' && data.spaces === undefined);
   // Upgrade older snapshots before staging, keeping remote sources intact.
   for (const entry of tables.entries) {
     entry.browser_sites ??= '[]';
-    if (data.version === '3' && (typeof entry.domain !== 'string' || typeof entry.icon_file !== 'string')) throw new Error('快照缺少图标来源或文件字段');
+    if (data.version !== '2' && (typeof entry.domain !== 'string' || typeof entry.icon_file !== 'string')) throw new Error('快照缺少图标来源或文件字段');
     entry.domain = getWebsiteDomain(entry.website || '');
     if (entry.icon_file === undefined) {
       entry.icon_file = localPath(entry.icon) || isManagedIcon(entry.icon) ? entry.icon : '';
@@ -211,8 +289,10 @@ export async function restoreSnapshot(password: string, text: string, root: stri
     tables.app_metadata = tables.app_metadata.filter(row => row.key !== 'trash_restore_grace_until');
     tables.app_metadata.push({ key: 'trash_restore_grace_until', value: new Date(Date.now() + 30 * 86400000).toISOString() });
     if (getMasterKey() !== key) throw new Error('保险库已锁定或主密码发生变化，未恢复任何账号');
-    await invoke('commit_backup_restore', { db, before, data: tables });
+    await invoke('commit_backup_restore', { db, before, data: tables, merge: false });
     committed = true;
+    // IDs from the previous vault may be absent or refer to unrelated rows.
+    useAppStore.getState().setSelectedSpaceId(null);
     localStorage.setItem('fallvault-settings', encoded);
     useAppStore.getState().updateSettings(nextSettings);
     await finishRestoredSettings();

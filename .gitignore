@@ -43,6 +43,7 @@ assets/edge-profile-*/
 *.njsproj
 *.sln
 *.sw?
+.openidea/
 
 # Logs
 logs/

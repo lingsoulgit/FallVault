@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Entry, Folder, Tag, AppSettings, ThemeDef } from '@/types';
+import type { Entry, Folder, Tag, Space, AppSettings, ThemeDef } from '@/types';
 import { THEMES, applyTheme } from '@/types';
 import { DEFAULT_BG_TOKEN, FAVORITES_VIEW_ID, TRASH_VIEW_ID } from '@/lib/constants';
 
@@ -9,6 +9,16 @@ interface NewEntryPrefill {
 }
 
 interface AppState {
+  spaces: Space[];
+  selectedSpaceId: number | null;
+  entryCounts: { space_id: number; folder_id: number | null; count: number }[];
+  setSelectedSpaceId: (id: number | null) => void;
+  selecting: boolean;
+  setSelecting: (selecting: boolean) => void;
+  moveRequest: { ids: number[]; spaceId?: number; folderId?: number | null } | null;
+  openMoveEntries: (ids: number[], spaceId?: number, folderId?: number | null) => void;
+  closeMoveEntries: () => void;
+
   // Data
   entries: Entry[];
   folders: Folder[];
@@ -146,9 +156,18 @@ function loadSettings(): AppSettings {
 }
 
 const initialSettings = loadSettings();
+let refreshVersion = 0;
 const pendingFavoriteIds = new Set<number>();
 
 export const useAppStore = create<AppState>((set, get) => ({
+  spaces: [],
+  entryCounts: [],
+  selectedSpaceId: null,
+  selecting: false,
+  setSelecting: (selecting) => set({ selecting }),
+  moveRequest: null,
+  openMoveEntries: (ids, spaceId, folderId) => set({ moveRequest: { ids, spaceId, folderId } }),
+  closeMoveEntries: () => set({ moveRequest: null }),
   entries: [],
   folders: [],
   tags: [],
@@ -177,9 +196,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   setTags: (tags) => set({ tags }),
   setFavorites: (favorites) => set({ favorites }),
   setTrashEntries: (trashEntries) => set({ trashEntries }),
-  setSelectedFolderId: (id) => set({ selectedFolderId: id, selectedTagId: null, searchQuery: '' }),
-  setSelectedTagId: (id) => set({ selectedTagId: id, selectedFolderId: null, searchQuery: '' }),
-  setSearchQuery: (query) => set({ searchQuery: query, selectedFolderId: null, selectedTagId: null }),
+  setSelectedSpaceId: (id) => set({ selectedSpaceId: id, selectedFolderId: null, selectedTagId: null, searchQuery: '' }),
+  setSelectedFolderId: (id) => set({ selectedSpaceId: get().folders.find(f => f.id === id)?.space_id ?? null, selectedFolderId: id, selectedTagId: null, searchQuery: '' }),
+  setSelectedTagId: (id) => set({ selectedSpaceId: get().tags.find(t => t.id === id)?.space_id ?? null, selectedTagId: id, selectedFolderId: null, searchQuery: '' }),
+  setSearchQuery: (query) => set({ searchQuery: query, selectedSpaceId: null, selectedFolderId: null, selectedTagId: null }),
   setSelectedEntryId: (id) => set({ selectedEntryId: id }),
   setDetailOpen: (open) => set({ isDetailOpen: open }),
   setIsLoading: (loading) => set({ isLoading: loading }),
@@ -250,37 +270,31 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   refreshAll: async () => {
+    const version = ++refreshVersion;
+    const { selectedSpaceId, selectedFolderId, selectedTagId, searchQuery } = get();
     set({ isLoading: true });
     try {
-      const { getFolders, getTags, getEntries, getFavorites, getTrashedEntries } = await import('@/lib/db');
+      const db = await import('@/lib/db');
       const { isLocked } = await import('@/lib/crypto');
-          // 分类/标签不涉及加密，始终可加载
-      const [folders, tags] = await Promise.all([getFolders(), getTags()]);
-          let entries: any[] = [];
-      let favorites: any[] = [];
-      let trashEntries: any[] = [];
-      // 账号数据需要解锁后才可读（否则保持空，等解锁后再刷）
-      if (!isLocked()) {
-        try {
-          const selectedFolderId = get().selectedFolderId;
-          const isVirtualView = selectedFolderId === FAVORITES_VIEW_ID || selectedFolderId === TRASH_VIEW_ID;
-          const results = await Promise.all([
-            getEntries(isVirtualView ? undefined : selectedFolderId || undefined, get().selectedTagId || undefined, get().searchQuery || undefined),
-            getFavorites(),
-            getTrashedEntries(),
-          ]);
-          entries = results[0];
-          favorites = results[1];
-          trashEntries = results[2];
-                } catch (e) {
-        }
-      } else {
-            }
-      set({ folders, tags, entries, favorites, trashEntries });
-    } catch (e) {
-      console.error('Refresh failed:', e);
+      const [spaces, folders, tags, entryCounts] = await Promise.all([
+        db.getSpaces(), db.getFolders(), db.getTags(), db.getEntryCounts(),
+      ]);
+      if (version !== refreshVersion) return;
+      const isVirtualView = selectedFolderId === FAVORITES_VIEW_ID || selectedFolderId === TRASH_VIEW_ID;
+      const [entries, favorites, trashEntries] = isLocked() ? [[], [], []] : await Promise.all([
+        db.getEntries(isVirtualView ? undefined : selectedFolderId ?? undefined, selectedTagId ?? undefined,
+          searchQuery || undefined, selectedSpaceId ?? undefined),
+        db.getFavorites(),
+        db.getTrashedEntries(),
+      ]);
+      // 快速切换目录或输入搜索词时，较早的解密结果不能覆盖当前视图。
+      if (version !== refreshVersion || isLocked()) return;
+      set({ spaces, folders, tags, entryCounts, entries, favorites, trashEntries });
+    } catch (error) {
+      if (version === refreshVersion) set({ entries: [], favorites: [], trashEntries: [] });
+      console.error('Refresh failed:', error);
     } finally {
-      set({ isLoading: false });
+      if (version === refreshVersion) set({ isLoading: false });
     }
   },
 }));

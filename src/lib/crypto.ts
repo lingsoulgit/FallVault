@@ -358,6 +358,7 @@ export async function migratePlaintextToEncrypted(): Promise<number> {
 // 2) 全部条目解密健康检查（统计损坏/解不开的记录）
 
 export interface IntegrityIssue {
+  spaceId: number;
   entryId: number;
   title: string;
   website: string;
@@ -393,7 +394,7 @@ export async function verifyIntegrity(): Promise<IntegrityReport> {
       const row = entriesById.get(Number(entryId));
       let issue = issues.get(Number(entryId));
       if (!issue) {
-        issue = { entryId: Number(entryId), title: row?.title || '', website: row?.website || '', deleted: !!row?.deleted_at, fields: [], historyIds: [], attachments: [] };
+        issue = { spaceId: row?.space_id ?? 1, entryId: Number(entryId), title: row?.title || '', website: row?.website || '', deleted: !!row?.deleted_at, fields: [], historyIds: [], attachments: [] };
         issues.set(Number(entryId), issue);
       }
       if (!issue.fields.includes(field)) issue.fields.push(field);

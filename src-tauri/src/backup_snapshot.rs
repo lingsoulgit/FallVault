@@ -1,13 +1,16 @@
 use serde_json::{Map, Value};
 use sqlx::{Sqlite, SqlitePool, Transaction};
+use std::collections::{HashMap, HashSet};
 use tauri_plugin_sql::{DbInstances, DbPool};
 
 // Fixed table/column allowlist: no SQL supplied by the WebView is executed.
 const TABLES: &[(&str, &[&str])] = &[
+    ("spaces", &["id", "name", "icon", "color", "sort_order"]),
     (
         "folders",
         &[
             "id",
+            "space_id",
             "name",
             "icon",
             "parent_id",
@@ -15,11 +18,22 @@ const TABLES: &[(&str, &[&str])] = &[
             "created_at",
         ],
     ),
-    ("tags", &["id", "name", "color", "sort_order", "created_at"]),
+    (
+        "tags",
+        &[
+            "id",
+            "space_id",
+            "name",
+            "color",
+            "sort_order",
+            "created_at",
+        ],
+    ),
     (
         "entries",
         &[
             "id",
+            "space_id",
             "title",
             "username",
             "password",
@@ -98,6 +112,119 @@ pub async fn read_backup_snapshot(
     Ok(snapshot)
 }
 
+fn id(value: &Value) -> Result<i64, String> {
+    value
+        .as_i64()
+        .filter(|v| (1..=9_007_199_254_740_991).contains(v))
+        .ok_or_else(|| "备份 ID 无效".into())
+}
+
+// Validate even when a pooled connection has foreign_keys disabled. Legacy
+// imports can reference existing rows but may only append to the default space.
+fn prepare_restore(data: &mut Value, base: Option<&Value>) -> Result<(), String> {
+    let mut spaces = HashSet::new();
+    let mut folders = HashMap::new();
+    let mut tags = HashMap::new();
+    let mut entries = HashMap::new();
+    for source in base.into_iter().chain(std::iter::once(&*data)) {
+        for (table, columns) in TABLES {
+            for row in source[*table]
+                .as_array()
+                .ok_or_else(|| format!("备份缺少 {table}"))?
+            {
+                if columns.iter().any(|c| row.get(*c).is_none()) {
+                    return Err(format!("备份 {table} 的字段不完整"));
+                }
+                if columns[0] == "id" {
+                    id(&row["id"])?;
+                }
+                if columns.contains(&"space_id") && !spaces.contains(&id(&row["space_id"])?) {
+                    return Err(format!("备份 {table} 引用了不存在的空间"));
+                }
+                let unique = match *table {
+                    "spaces" => spaces.insert(id(&row["id"])?),
+                    "folders" => {
+                        let parent = if row["parent_id"].is_null() {
+                            None
+                        } else {
+                            Some(id(&row["parent_id"])?)
+                        };
+                        folders
+                            .insert(id(&row["id"])?, (id(&row["space_id"])?, parent))
+                            .is_none()
+                    }
+                    "tags" => tags
+                        .insert(id(&row["id"])?, id(&row["space_id"])?)
+                        .is_none(),
+                    "entries" => {
+                        let space = id(&row["space_id"])?;
+                        if !row["folder_id"].is_null()
+                            && folders.get(&id(&row["folder_id"])?).map(|f| f.0) != Some(space)
+                        {
+                            return Err("账号分类不存在或跨空间".into());
+                        }
+                        entries.insert(id(&row["id"])?, space).is_none()
+                    }
+                    "entry_tags" | "attachments" | "password_history" => {
+                        let space = entries
+                            .get(&id(&row["entry_id"])?)
+                            .ok_or("备份引用的账号不存在")?;
+                        if *table == "entry_tags" && tags.get(&id(&row["tag_id"])?) != Some(space) {
+                            return Err("账号标签不存在或跨空间".into());
+                        }
+                        true
+                    }
+                    _ => true,
+                };
+                if !unique {
+                    return Err(format!("备份 {table} 的 ID 重复"));
+                }
+            }
+        }
+    }
+    if !spaces.contains(&1) {
+        return Err("备份缺少默认空间".into());
+    }
+    if base.is_some() {
+        for table in ["spaces", "app_metadata", "password_history"] {
+            if !data[table].as_array().unwrap().is_empty() {
+                return Err("旧版备份包含不支持的表数据".into());
+            }
+        }
+        for table in ["folders", "tags", "entries"] {
+            if data[table]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["space_id"] != 1)
+            {
+                return Err("旧版备份只能导入默认空间".into());
+            }
+        }
+    }
+    let mut depths = HashMap::new();
+    for (&folder, &(space, mut parent)) in &folders {
+        let mut depth = 1;
+        while let Some(p) = parent {
+            let &(parent_space, next) = folders.get(&p).ok_or("上级分类不存在")?;
+            if space != parent_space {
+                return Err("分类不能跨空间".into());
+            }
+            depth += 1;
+            if depth > 3 {
+                return Err("分类存在循环或超过三层".into());
+            }
+            parent = next;
+        }
+        depths.insert(folder, depth);
+    }
+    data["folders"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by_key(|row| depths[&row["id"].as_i64().unwrap()]);
+    Ok(())
+}
+
 async fn insert_rows(
     tx: &mut Transaction<'_, Sqlite>,
     table: &str,
@@ -106,9 +233,6 @@ async fn insert_rows(
 ) -> Result<(), String> {
     let rows = rows.as_array().ok_or_else(|| format!("备份缺少 {table}"))?;
     for row in rows {
-        if !row.is_object() || columns.iter().any(|c| row.get(*c).is_none()) {
-            return Err(format!("备份 {table} 的字段不完整"));
-        }
         let placeholders = vec!["?"; columns.len()].join(",");
         let sql = format!(
             "INSERT INTO {table} ({}) VALUES ({placeholders})",
@@ -129,7 +253,13 @@ async fn insert_rows(
     Ok(())
 }
 
-async fn replace_snapshot(pool: &SqlitePool, before: &Value, data: &Value) -> Result<(), String> {
+async fn restore_rows(
+    pool: &SqlitePool,
+    before: &Value,
+    mut data: Value,
+    merge: bool,
+) -> Result<(), String> {
+    prepare_restore(&mut data, merge.then_some(before))?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     // Acquire a writer lock before comparing. Files have already been validated
     // and staged under unique names, so a rollback leaves the old vault intact.
@@ -140,20 +270,29 @@ async fn replace_snapshot(pool: &SqlitePool, before: &Value, data: &Value) -> Re
     if &read_snapshot(&mut tx).await? != before {
         return Err("恢复准备期间保险库发生变化，未覆盖任何账号，请重试".into());
     }
-    sqlx::query("PRAGMA defer_foreign_keys = ON")
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-    for table in [
-        "entry_tags",
-        "attachments",
-        "password_history",
-        "entries",
-        "folders",
-        "tags",
-        "app_metadata",
-    ] {
-        sqlx::query(&format!("DELETE FROM {table}"))
+    if !merge {
+        for table in [
+            "entry_tags",
+            "attachments",
+            "password_history",
+            "entries",
+            "tags",
+            "app_metadata",
+        ] {
+            sqlx::query(&format!("DELETE FROM {table}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        // Delete leaves first, keeping the parent and space triggers enabled.
+        for _ in 0..3 {
+            let deleted = sqlx::query("DELETE FROM folders WHERE id NOT IN (SELECT parent_id FROM folders WHERE parent_id IS NOT NULL)")
+                .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            if deleted.rows_affected() == 0 {
+                break;
+            }
+        }
+        sqlx::query("DELETE FROM spaces")
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
@@ -162,14 +301,23 @@ async fn replace_snapshot(pool: &SqlitePool, before: &Value, data: &Value) -> Re
         insert_rows(&mut tx, table, columns, &data[*table]).await?;
     }
     // Never replace local master-key material or cached credentials.
-    sqlx::query("DELETE FROM fly_meta WHERE key IN ('ios_bank_cards', 'ios_extras')")
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+    if !merge {
+        sqlx::query("DELETE FROM fly_meta WHERE key IN ('ios_bank_cards', 'ios_extras')")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     let portable = data["fly_meta"].as_array().ok_or("备份元数据无效")?;
     for row in portable {
         if !matches!(row["key"].as_str(), Some("ios_bank_cards" | "ios_extras")) {
             return Err("备份包含不可移植的密钥元数据".into());
+        }
+        if merge {
+            sqlx::query("DELETE FROM fly_meta WHERE key = ?")
+                .bind(row["key"].as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
         }
     }
     insert_rows(&mut tx, "fly_meta", &["key", "value"], &data["fly_meta"]).await?;
@@ -181,9 +329,16 @@ pub async fn commit_backup_restore(
     db: String,
     before: Value,
     data: Value,
+    merge: Option<bool>,
     instances: tauri::State<'_, DbInstances>,
 ) -> Result<(), String> {
-    replace_snapshot(&pool_for(&db, &instances).await?, &before, &data).await
+    restore_rows(
+        &pool_for(&db, &instances).await?,
+        &before,
+        data,
+        merge.unwrap_or(false),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -210,6 +365,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
+            crate::spaces::migrate(&pool).await.unwrap();
             sqlx::query("INSERT INTO fly_meta VALUES ('master_salt','local-secret')")
                 .execute(&pool)
                 .await
@@ -222,17 +378,25 @@ mod tests {
             let sites = r#"["https://login.example.net","c{数字}-example.com"]"#;
             next["entries"][0]["browser_sites"] = serde_json::json!(sites);
             next["fly_meta"] = serde_json::json!([]);
-            next["tags"] = serde_json::json!([{"id": 11,"name":"tag","color":"orange","sort_order":0,"created_at":"time"}]);
+            next["spaces"].as_array_mut().unwrap().push(serde_json::json!({"id":9,"name":"Work","icon":"Layers","color":"blue","sort_order":3}));
+            next["entries"][0]["space_id"] = serde_json::json!(9);
+            next["entries"][0]["folder_id"] = serde_json::json!(7);
+            next["entry_tags"] = serde_json::json!([{"entry_id":3,"tag_id":11}]);
+            next["tags"] = serde_json::json!([{"id": 11,"space_id":9,"name":"tag","color":"orange","sort_order":0,"created_at":"time"}]);
             next["folders"] = serde_json::json!([
-                {"id":7,"name":"child","icon":"Folder","parent_id":20,"sort_order":1,"created_at":"time"},
-                {"id":20,"name":"parent","icon":"Folder","parent_id":null,"sort_order":0,"created_at":"time"}
+                {"id":7,"space_id":9,"name":"child","icon":"Folder","parent_id":20,"sort_order":1,"created_at":"time"},
+                {"id":20,"space_id":9,"name":"parent","icon":"Folder","parent_id":30,"sort_order":0,"created_at":"time"},
+                {"id":30,"space_id":9,"name":"root","icon":"Folder","parent_id":null,"sort_order":0,"created_at":"time"}
             ]);
-            replace_snapshot(&pool, &before, &next).await.unwrap();
-            let preserved =
-                sqlx::query("SELECT domain,icon,icon_file,deleted_at,browser_sites FROM entries WHERE id=3")
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
+            restore_rows(&pool, &before, next.clone(), false)
+                .await
+                .unwrap();
+            let preserved = sqlx::query(
+                "SELECT domain,icon,icon_file,deleted_at,browser_sites FROM entries WHERE id=3",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
             use sqlx::Row;
             assert_eq!(preserved.get::<String, _>("browser_sites"), sites);
             assert_eq!(preserved.get::<String, _>("domain"), "example.com");
@@ -248,23 +412,46 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(salt, "local-secret");
-            assert!(replace_snapshot(&pool, &before, &next)
+            assert!(restore_rows(&pool, &before, next.clone(), false)
                 .await
                 .unwrap_err()
                 .contains("发生变化"));
             let mut tx = pool.begin().await.unwrap();
             let before = read_snapshot(&mut tx).await.unwrap();
             tx.commit().await.unwrap();
-            next["entries"] = serde_json::json!([{"id":3}]); // fails after deleting old rows
-            assert!(replace_snapshot(&pool, &before, &next).await.is_err());
+            assert_eq!(before["spaces"][1], next["spaces"][1]);
+            assert_eq!(before["entries"][0]["space_id"], 9);
+            assert_eq!(before["entries"][0]["folder_id"], 7);
+            assert_eq!(before["entry_tags"], next["entry_tags"]);
+            next["entries"][0]["title"] = Value::Null; // NOT NULL fails after deleting old rows
+            assert!(restore_rows(&pool, &before, next.clone(), false)
+                .await
+                .is_err());
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tags")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
             assert_eq!(count, 1); // old snapshot survives rollback
-            next["entries"] = serde_json::json!([]);
-            next["folders"][0]["parent_id"] = serde_json::json!(999);
-            assert!(replace_snapshot(&pool, &before, &next).await.is_err()); // deferred FK check
+            next["entries"][0]["title"] = serde_json::json!("source");
+            for (table, field, value) in [
+                ("folders", "parent_id", 999),
+                ("folders", "parent_id", 7),
+                ("folders", "space_id", 1),
+                ("tags", "space_id", 1),
+                ("entries", "space_id", 1),
+                ("entries", "space_id", 99),
+                ("entry_tags", "tag_id", 12),
+                ("entry_tags", "entry_id", 99),
+            ] {
+                let mut invalid = next.clone();
+                invalid[table][0][field] = serde_json::json!(value);
+                assert!(prepare_restore(&mut invalid, None).is_err());
+            }
+            next["folders"].as_array_mut().unwrap().push(serde_json::json!({"id":8,"space_id":9,"name":"fourth","icon":"Folder","parent_id":7,"sort_order":1,"created_at":"time"}));
+            assert!(restore_rows(&pool, &before, next, false)
+                .await
+                .unwrap_err()
+                .contains("三层"));
             let parent: i64 = sqlx::query_scalar("SELECT parent_id FROM folders WHERE id=7")
                 .fetch_one(&pool)
                 .await
@@ -276,6 +463,33 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(count, 1); // defaults must not reappear after a restore
+
+            // v1 only appends. Same tag name in a different space is legal.
+            let mut tx = pool.begin().await.unwrap();
+            let current = read_snapshot(&mut tx).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut added = serde_json::json!({
+                "spaces": [], "folders": [], "entries": [], "entry_tags": [],
+                "attachments": [], "password_history": [], "app_metadata": [], "fly_meta": [],
+                "tags": [{"id":12,"space_id":1,"name":"tag","color":"blue","sort_order":0,"created_at":"time"}]
+            });
+            added["entries"] = serde_json::json!([current["entries"][0]]);
+            added["entries"][0]["id"] = serde_json::json!(4);
+            added["entries"][0]["folder_id"] = Value::Null;
+            added["entries"][0]["space_id"] = serde_json::json!(1);
+            added["entry_tags"] = serde_json::json!([{"entry_id":4,"tag_id":12}]);
+            let mut bad = added.clone();
+            bad["entry_tags"][0]["tag_id"] = serde_json::json!(11);
+            assert!(restore_rows(&pool, &current, bad, true).await.is_err());
+            restore_rows(&pool, &current, added, true).await.unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            let merged = read_snapshot(&mut tx).await.unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(merged["spaces"], current["spaces"]);
+            assert_eq!(merged["entries"][0], current["entries"][0]);
+            assert_eq!(merged["entries"][1]["id"], 4);
+            assert_eq!(merged["entry_tags"][1]["tag_id"], 12);
+            assert_eq!(merged["fly_meta"], current["fly_meta"]);
         });
     }
 }

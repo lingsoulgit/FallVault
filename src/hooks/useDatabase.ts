@@ -7,6 +7,7 @@ import { initializeIconStore } from '@/lib/iconStore';
 export function useDatabase() {
   const [startup, setStartup] = useState<'loading' | 'ready' | 'failed'>('loading');
   const refreshAll = useAppStore((s) => s.refreshAll);
+  const selectedSpaceId = useAppStore((s) => s.selectedSpaceId);
   const selectedFolderId = useAppStore((s) => s.selectedFolderId);
   const selectedTagId = useAppStore((s) => s.selectedTagId);
   const searchQuery = useAppStore((s) => s.searchQuery);
@@ -41,6 +42,6 @@ export function useDatabase() {
   // 分类/标签/搜索变化时自动刷新列表
   useEffect(() => {
     refreshAll();
-  }, [selectedFolderId, selectedTagId, searchQuery, refreshAll]);
+  }, [selectedSpaceId, selectedFolderId, selectedTagId, searchQuery, refreshAll]);
   return startup;
 }

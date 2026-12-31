@@ -43,10 +43,10 @@ export async function captureLogin(page: Page) {
 }
 
 export async function fill(page: Page, token: string, id: number, mode: FillMode,
-  approval?: string) {
+  approval?: string, spaceId?: number) {
   const { tabId, documentId, origin } = page;
   if (approval) await assertCurrentPage(page);
-  const reply = await send(token, { action: 'fill', origin, id, mode, ...(approval && { approval }) });
+  const reply = await send(token, { action: 'fill', origin, id, mode, ...(spaceId && { spaceId }), ...(approval && { approval }) });
   if (!('fields' in reply)) throw new Error('failed');
   const [current] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (current?.id !== tabId || !current.url || httpsOrigin(current.url) !== origin) throw new Error('changed');
@@ -61,7 +61,7 @@ export async function fill(page: Page, token: string, id: number, mode: FillMode
   if (approval) {
     if (!reply.association) return false;
     try {
-      const result = await send(token, { action: 'associate', id, origin, approval: reply.association });
+      const result = await send(token, { action: 'associate', id, origin, ...(spaceId && { spaceId }), approval: reply.association });
       return 'associated' in result && result.associated;
     } catch {
       return false;

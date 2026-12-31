@@ -1,4 +1,13 @@
+export interface Space {
+  id: number;
+  name: string;
+  icon: string;
+  color: string;
+  sort_order: number;
+}
+
 export interface Folder {
+  space_id: number;
   id: number;
   name: string;
   icon: string;
@@ -8,6 +17,7 @@ export interface Folder {
 }
 
 export interface Tag {
+  space_id: number;
   id: number;
   name: string;
   color: string;
@@ -16,6 +26,8 @@ export interface Tag {
 }
 
 export interface Entry {
+  space_id: number;
+  space_name?: string;
   id: number;
   title: string;
   username: string;

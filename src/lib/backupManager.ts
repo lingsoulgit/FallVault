@@ -14,7 +14,7 @@ import {
   getLastGithubBackupAt,
   getVaultChangeMarker,
   getVaultChangeTime,
-  setLastGithubBackupAt,
+  recordGithubBackupResult,
   VAULT_CHANGED_EVENT,
 } from '@/lib/vaultChange';
 
@@ -30,6 +30,12 @@ export interface BackupInfo {
   time: string;       // 可读时间
   size: string;       // 可读大小
   sizeBytes: number;
+}
+
+let lastBackupFailure: string | null = null;
+
+export function getLastBackupFailure(): string | null {
+  return lastBackupFailure;
 }
 
 function ts(d: Date): string {
@@ -71,6 +77,7 @@ export async function ensureBackupDir(): Promise<string> {
 // 加密密码使用主密码，因此恢复时输入主密码即可（与"恢复备份"完全一致）
 // 自动备份需要已配置数据目录；更新前备份也允许使用默认目录。两者都需要解锁。
 export async function createBackup(purpose: 'auto' | 'update' = 'auto'): Promise<string | null> {
+  lastBackupFailure = null;
   try {
     if (purpose === 'auto' && !isDataDirSet()) return null;
     const mp = getMasterPassword();
@@ -83,6 +90,9 @@ export async function createBackup(purpose: 'auto' | 'update' = 'auto'): Promise
     if (purpose === 'auto') await pruneBackups();
     return dest;
   } catch (e) {
+    lastBackupFailure = String((e as { message?: unknown })?.message || e)
+      .replace(/^Error:\s*/, '')
+      .slice(0, 240);
     console.error('createBackup failed', e);
     return null;
   }
@@ -283,8 +293,8 @@ async function runGithubAutoBackup(onTick?: (ok: boolean) => void): Promise<bool
     const changeMarker = getVaultChangeMarker();
     if (!changeMarker) return null;
 
+    const cfg = useAppStore.getState().settings.githubAutoBackup;
     try {
-      const cfg = useAppStore.getState().settings.githubAutoBackup;
       if (!cfg.enabled || !cfg.repo || !cfg.tokenLabel) return null;
       const changeAt = getVaultChangeTime();
       if (changeAt && Date.now() < changeAt + GITHUB_CHANGE_DEBOUNCE_MS) return null;
@@ -297,6 +307,12 @@ async function runGithubAutoBackup(onTick?: (ok: boolean) => void): Promise<bool
       // 1) 生成本地加密备份
       const made = await createBackup();
       if (!made) {
+        recordGithubBackupResult(
+          cfg.repo,
+          'auto',
+          false,
+          getLastBackupFailure() || '本地备份文件生成失败，请确认已解锁且数据文件夹可用',
+        );
         onTick?.(false);
         return false;
       }
@@ -313,11 +329,13 @@ async function runGithubAutoBackup(onTick?: (ok: boolean) => void): Promise<bool
         maxBackups: cfg.maxBackups,
       });
 
-      setLastGithubBackupAt(cfg.repo);
+      recordGithubBackupResult(cfg.repo, 'auto', true);
       clearVaultChangeMarker(changeMarker);
       onTick?.(true);
       return true;
-    } catch {
+    } catch (error) {
+      const reason = String((error as { message?: unknown })?.message || error).replace(/^Error:\s*/, '');
+      recordGithubBackupResult(cfg.repo, 'auto', false, reason);
       onTick?.(false);
       return false;
     }

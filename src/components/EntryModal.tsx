@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { DragDropProvider, DragOverlay } from '@dnd-kit/react';
 import { isSortable } from '@dnd-kit/react/sortable';
 import { X, Save, Star, Eye, EyeOff, History, ImagePlus, Globe, KeyRound, RefreshCw, Plus, GripVertical } from 'lucide-react';
+import { EntryLocation, type LocationSelection } from './EntryLocation';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { createEntry, updateEntry, getPasswordHistory, getEntryTags, getAttachments, addAttachment, deleteAttachment } from '@/lib/db';
@@ -31,7 +32,7 @@ import { DOMAIN_INITIAL_ICON, getEntryIconUrl, getWebsiteDomain, getIconRevision
 export function EntryModal() {
   const {
     editingEntry, setEditingEntry, newEntryPrefill, setNewEntryPrefill,
-    setIsEntryModalOpen, folders, tags, refreshAll,
+    setIsEntryModalOpen, refreshAll,
   } = useAppStore();
   const { addToast } = useToastStore();
   const isEn = useAppStore((s) => s.settings?.language === 'en');
@@ -43,6 +44,8 @@ export function EntryModal() {
   const [siteText, setSiteText] = useState('');
   const [sitesEdited, setSitesEdited] = useState(false);
   const [sitesDamaged, setSitesDamaged] = useState(false);
+  const drafts = useRef(new Map<number, LocationSelection>());
+  const [tagsReady, setTagsReady] = useState(!editingEntry);
   const [selectedTags, setSelectedTags] = useState<number[]>([]);
   const [showPassword, setShowPassword] = useState(false);
   const [passwordHistory, setPasswordHistory] = useState<any[]>([]);
@@ -75,6 +78,8 @@ export function EntryModal() {
   const [totpInfo, setTotpInfo] = useState<{ name?: string; fromMigration: boolean } | null>(null);
 
   useEffect(() => {
+    let active = true;
+    drafts.current.clear();
     setSitesEdited(false);
     try {
       setSiteText(readSites((editingEntry ?? newEntryPrefill?.entry)?.browser_sites).join('\n'));
@@ -91,16 +96,23 @@ export function EntryModal() {
       setCustomIcon(editingEntry.icon || editingEntry.icon_file || null);
       setCustomFields(editingEntry.customFields && editingEntry.customFields.length ? editingEntry.customFields.map((f) => ({ ...f })) : []);
       loadHistory(editingEntry.id);
-      getEntryTags(editingEntry.id).then(setSelectedTags);
+      setTagsReady(false);
+      getEntryTags(editingEntry.id).then(ids => {
+        if (active) { setSelectedTags(ids); setTagsReady(true); }
+      }).catch(() => {
+        if (active) addToast(isEn ? 'Could not load tags' : '读取标签失败，请重新打开账号', 'error');
+      });
       getAttachments(editingEntry.id).then(setAttachments);
     } else {
-      const { selectedFolderId, selectedTagId } = useAppStore.getState();
+      setTagsReady(true);
+      const { selectedSpaceId, selectedFolderId, selectedTagId } = useAppStore.getState();
       const isRegularFolder = selectedFolderId !== null
         && selectedFolderId !== FAVORITES_VIEW_ID
         && selectedFolderId !== TRASH_VIEW_ID;
       const prefill = newEntryPrefill?.entry;
       setForm({
         title: '', username: '', password: '', website: '', notes: '', icon: '', icon_file: '',
+        space_id: selectedSpaceId ?? 1,
         folder_id: newEntryPrefill ? (prefill?.folder_id ?? null) : (isRegularFolder ? selectedFolderId : null),
         is_favorite: newEntryPrefill ? !!prefill?.is_favorite : selectedFolderId === FAVORITES_VIEW_ID,
         ...prefill,
@@ -113,6 +125,7 @@ export function EntryModal() {
       setStrength(null);
       setTotpInfo(null);
     }
+    return () => { active = false; };
   }, [editingEntry]);
 
   useEffect(() => {
@@ -289,6 +302,7 @@ export function EntryModal() {
   };
 
   const handleSave = async () => {
+    if (!tagsReady) return;
     if (editingEntry?.decryptErrors?.length) {
       addToast(isEn ? 'Unreadable fields must be recovered before saving.' : '该账号有无法解密的字段，已阻止保存以保留原始数据。', 'warning');
       return;
@@ -338,6 +352,7 @@ export function EntryModal() {
         }
       }
 
+      if (editingEntry && editingEntry.space_id !== form.space_id) useAppStore.getState().setDetailOpen(false);
       await refreshAll();
       setIsEntryModalOpen(false);
       setEditingEntry(null);
@@ -365,9 +380,6 @@ export function EntryModal() {
     addToast('密码已生成', 'success');
   };
 
-  const toggleTag = (tagId: number) => {
-    setSelectedTags(prev => prev.includes(tagId) ? prev.filter(t => t !== tagId) : [...prev, tagId]);
-  };
 
   const strengthColors = ['#D47070', '#D4B070', '#9B8DB5', '#7DB8D3', '#7DD3C0'];
   const strengthLabels = ['极弱', '弱', '一般', '强', '极强'];
@@ -546,33 +558,21 @@ export function EntryModal() {
             </p>
           </details>
 
-          {/* 分类 */}
-          <div>
-            <label className="text-xs text-[var(--moon-faint)] mb-1 block">所属分类</label>
-            <select value={form.folder_id || ''} onChange={e => setForm({ ...form, folder_id: e.target.value ? Number(e.target.value) : null })}
-              className="rune-input w-full px-3 py-2.5 text-sm bg-transparent">
-              <option value="" style={{ background: '#1A1A2E' }}>未分类</option>
-              {folders.map(f => <option key={f.id} value={f.id} style={{ background: '#1A1A2E' }}>{f.name}</option>)}
-            </select>
-          </div>
-
-          {/* 标签 */}
-          <div>
-            <label className="text-xs text-[var(--moon-faint)] mb-2 block">标签</label>
-            <div className="flex flex-wrap gap-2">
-              {tags.map(tag => (
-                <button key={tag.id} onClick={() => toggleTag(tag.id)}
-                  className={`text-xs px-3 py-1.5 rounded-full transition-all border ${
-                    selectedTags.includes(tag.id)
-                      ? 'border-transparent text-white'
-                      : 'border-[rgba(192,200,216,0.15)] text-[var(--moon-faint)] hover:border-[rgba(192,200,216,0.3)]'
-                  }`}
-                  style={selectedTags.includes(tag.id) ? { backgroundColor: tag.color } : {}}>
-                  {tag.name}
-                </button>
-              ))}
-            </div>
-          </div>
+          <fieldset disabled={!tagsReady} className="min-w-0 space-y-4">
+            <EntryLocation value={{ spaceId: form.space_id ?? 1, folderId: form.folder_id ?? null, tagIds: selectedTags }}
+              onChange={next => {
+                const current = form.space_id ?? 1;
+                if (current !== next.spaceId) {
+                  drafts.current.set(current, { spaceId: current, folderId: form.folder_id ?? null, tagIds: selectedTags });
+                  next = drafts.current.get(next.spaceId) ?? next;
+                }
+                setForm({ ...form, space_id: next.spaceId, folder_id: next.folderId });
+                setSelectedTags(next.tagIds);
+              }} />
+            {editingEntry && form.space_id !== editingEntry.space_id && (
+              <p className="text-xs text-[var(--warning)]">{isEn ? 'Changing spaces removes the previous folder and tags.' : '更换空间会移除原文件夹和标签关联。'}</p>
+            )}
+          </fieldset>
 
           {/* 备注 */}
           <div>
@@ -771,7 +771,7 @@ export function EntryModal() {
           <button onClick={() => { setIsEntryModalOpen(false); setEditingEntry(null); setNewEntryPrefill(null); }}
             className="rune-btn px-5 py-2.5 text-sm">取消</button>
           {editingEntry?.decryptErrors?.length ? <p className="text-xs text-amber-200 flex-1">{isEn ? 'Unreadable fields (saving blocked): ' : '无法解密，已阻止保存：'}{editingEntry.decryptErrors.map((field) => encryptedFieldLabel(field, isEn)).join('、')}</p> : null}
-          <SpecularButton disabled={!!editingEntry?.decryptErrors?.length} onClick={handleSave} className="px-6 py-2.5 text-sm" style={{ borderRadius: '12px', background: 'rgba(210,210,220,0.15)', borderColor: 'rgba(210,210,220,0.35)', color: 'var(--mint)' }}>
+          <SpecularButton disabled={!tagsReady || !!editingEntry?.decryptErrors?.length} onClick={handleSave} className="px-6 py-2.5 text-sm" style={{ borderRadius: '12px', background: 'rgba(210,210,220,0.15)', borderColor: 'rgba(210,210,220,0.35)', color: 'var(--mint)' }}>
             <Save size={16} /> {isEditing ? '保存' : '保存'}
           </SpecularButton>
         </div>

@@ -1,5 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Lock, Star, ExternalLink, Copy, Eye, EyeOff, Edit2, Trash2, Paperclip, Folder, GripVertical } from 'lucide-react';
+import { SpaceBadge } from './SpaceBadge';
+import { folderPath } from '@/lib/spaces';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { moveEntryToTrash } from '@/lib/db';
@@ -22,12 +24,15 @@ function useImgError(source: string | null) {
   return { error, onError };
 }
 
-export function EntryCard({ entry, index = 0, dragHandleRef }: {
+export function EntryCard({ entry, index = 0, dragHandleRef, selected, onSelect, dragIds }: {
+  selected?: boolean;
+  onSelect?: () => void;
+  dragIds?: number[];
   entry: Entry;
   index?: number;
   dragHandleRef?: React.Ref<HTMLButtonElement>;
 }) {
-  const { setEditingEntry, setIsEntryModalOpen, setDetailOpen, setSelectedEntryId, toggleEntryFavorite, refreshAll, setConfirmDialog, settings } = useAppStore();
+  const { setEditingEntry, setIsEntryModalOpen, setDetailOpen, setSelectedEntryId, toggleEntryFavorite, refreshAll, setConfirmDialog, settings, selectedSpaceId, folders } = useAppStore();
   const { addToast } = useToastStore();
   const isEn = settings?.language === 'en';
   const [showPassword, setShowPassword] = useState(false);
@@ -142,6 +147,11 @@ export function EntryCard({ entry, index = 0, dragHandleRef }: {
             onMouseEnter={() => setIsHovered(true)}
             onMouseLeave={() => setIsHovered(false)}
             onClick={handleOpen}
+            onClickCapture={selected === undefined ? undefined : e => {
+              e.stopPropagation();
+              onSelect?.();
+            }}
+            style={selected ? { boxShadow: 'inset 0 0 0 2px var(--mint)' } : undefined}
           >
             {/* 顶部发光条 */}
             <div className="absolute top-0 left-6 right-6 h-[1.5px] rounded-full transition-all duration-500"
@@ -154,8 +164,17 @@ export function EntryCard({ entry, index = 0, dragHandleRef }: {
             />
 
             {/* 头部 */}
-            <div className="flex items-center gap-2 pr-8">
-              {dragHandleRef && (
+            <div className="flex items-center gap-2 pr-8"
+              draggable
+              onDragStart={event => {
+                event.dataTransfer.clearData();
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('application/x-fallvault-entry', JSON.stringify(dragIds ?? [entry.id]));
+              }}>
+              {selected !== undefined && (
+                <input type="checkbox" checked={selected} readOnly aria-label={entry.title} className="accent-[var(--mint)]" />
+              )}
+              {dragHandleRef && selected === undefined && (
                 <button
                   type="button"
                   ref={dragHandleRef}
@@ -174,13 +193,16 @@ export function EntryCard({ entry, index = 0, dragHandleRef }: {
                 }}
               >
                 {customIconUrl && !customError.error ? (
-                  <img src={customIconUrl} alt="" className="w-full h-full object-cover" onError={() => { customError.onError();void recoverEntryIcon(entry.id).catch(console.warn); }} />
+                  <img draggable={false} src={customIconUrl} alt="" className="w-full h-full object-cover" onError={() => { customError.onError();void recoverEntryIcon(entry.id).catch(console.warn); }} />
                 ) : (
                   <Lock size={15} style={{ color: 'var(--mint)' }} />
                 )}
               </div>
               <div className="min-w-0 flex-1">
-                <h3 className="font-semibold text-[var(--moon)] truncate text-[14px] leading-tight">{entry.title}</h3>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <h3 className="truncate text-[14px] font-semibold leading-tight text-[var(--moon)]">{entry.title}</h3>
+                  {selectedSpaceId === null && <SpaceBadge id={entry.space_id} />}
+                </div>
                 {entry.website && (
                   <div className="group mt-0.5 flex min-w-0 items-center gap-0.5">
                     <button
@@ -278,7 +300,7 @@ export function EntryCard({ entry, index = 0, dragHandleRef }: {
 
                 <span
                   className="flex max-w-[96px] shrink-0 items-center gap-1 rounded border border-[rgba(192,200,216,0.15)] bg-[rgba(192,200,216,0.06)] px-1.5 py-0.5 text-[9px] font-medium text-[var(--moon-dim)]"
-                  title={`${isEn ? 'Category' : '分类'}：${folderName}`}
+                  title={entry.folder_id ? folderPath(folders, entry.folder_id) : folderName}
                 >
                   <Folder size={10} className="shrink-0" aria-hidden="true" />
                   <span className="truncate">{folderName}</span>

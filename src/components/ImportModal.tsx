@@ -1,10 +1,13 @@
-import { useEffect, useState } from 'react';
-import { X, Upload, FileSpreadsheet, FileText, FileJson, AlertTriangle } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { X, Upload, FileSpreadsheet, AlertTriangle } from 'lucide-react';
 import { useToastStore } from '@/stores/toastStore';
-import { parseImportFile, importEntries, ParsedRow, ConflictMode, ImportResult } from '@/lib/importEntries';
+import {
+  countImportDuplicates, defaultImportTargets, folderParts, importEntries, parseImportFile,
+  type ConflictMode, type ParsedRow,
+} from '@/lib/importEntries';
+import { MAX_FOLDER_DEPTH } from '@/lib/spaces';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '@/stores/appStore';
-import { translate, LangKey } from '@/lib/i18n';
 import { startWindowDragFromBackdrop } from '@/lib/windowDrag';
 
 interface ImportModalProps {
@@ -13,16 +16,38 @@ interface ImportModalProps {
 }
 
 export function ImportModal({ onClose, onImported }: ImportModalProps) {
-  const { settings } = useAppStore();
+  const { settings, spaces, selectedSpaceId } = useAppStore();
   const { addToast } = useToastStore();
   const isEn = settings.language === 'en';
-  const t = (k: LangKey) => translate(settings.language, k);
 
   const [rows, setRows] = useState<ParsedRow[] | null>(null);
   const [fileName, setFileName] = useState('');
-  const [duplicates, setDuplicates] = useState(0);
-  const [mode, setMode] = useState<ConflictMode>('ask');
+  const [targets, setTargets] = useState(new Map<string, number>());
+  const [duplicates, setDuplicates] = useState<number | null>(null);
+  const [mode, setMode] = useState<ConflictMode>('all_skip');
   const [importing, setImporting] = useState(false);
+
+  const selected = useMemo(() => (rows ?? []).filter((row) => targets.get(row.space || '') !== -1), [rows, targets]);
+  const missingTarget = [...targets.values()].some((id) => id !== -1 && !spaces.some((space) => space.id === id));
+  const tooDeep = selected.some((row) => folderParts(row.folder).length > MAX_FOLDER_DEPTH);
+  const ready = selected.length > 0 && !missingTarget && !tooDeep;
+
+  useEffect(() => {
+    if (!ready) return;
+    let cancelled = false;
+    countImportDuplicates(selected, targets).then((count) => {
+      if (!cancelled) setDuplicates(count);
+    }).catch(() => {
+      if (!cancelled) addToast(isEn ? 'Duplicate check failed' : '检查重复账号失败', 'error');
+    });
+    return () => { cancelled = true; };
+  }, [ready, selected, targets, addToast, isEn]);
+
+  const changeTargets = (next: Map<string, number>) => {
+    setDuplicates(null);
+    setMode('all_skip');
+    setTargets(next);
+  };
 
   const pickFile = async () => {
     const file = await open({
@@ -41,22 +66,8 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
         addToast(isEn ? 'No valid entries found in file' : '文件中没有识别到有效账号', 'warning');
         return;
       }
+      changeTargets(defaultImportTargets(parsed, spaces, selectedSpaceId));
       setRows(parsed);
-      // 读取现有条目判定重复数量
-      const getExisting = (await import('@/lib/db')).getEntries;
-      const existing = await getExisting();
-      const existingKeys = new Set(existing.map((e) => `${(e.website || '').toLowerCase()}|${(e.username || '').toLowerCase()}`));
-      const dupCount = parsed.filter((r) => {
-        const k = `${(r.website || '').trim().toLowerCase()}|${(r.username || '').trim().toLowerCase()}`;
-        return k && existingKeys.has(k);
-      }).length;
-      setDuplicates(dupCount);
-      addToast(
-        isEn
-          ? `Parsed ${parsed.length} entries${dupCount ? `, ${dupCount} duplicates` : ''}`
-          : `解析到 ${parsed.length} 条${dupCount ? `，${dupCount} 条重复` : ''}`,
-        'success'
-      );
     } catch (e) {
       console.error('parse import failed', e);
       addToast(isEn ? 'Failed to parse file' : '解析文件失败', 'error');
@@ -64,18 +75,18 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
   };
 
   const doImport = async () => {
-    if (!rows) return;
+    if (!ready || duplicates === null || importing) return;
     setImporting(true);
     try {
-      const result: ImportResult = await importEntries(rows, mode);
+      const result = await importEntries(selected, mode, targets);
       addToast(
         isEn
           ? `Imported ${result.imported}${result.skipped ? `, skipped ${result.skipped}` : ''}`
           : `已导入 ${result.imported} 条${result.skipped ? `，跳过 ${result.skipped} 条` : ''}`,
         result.errors.length === 0 ? 'success' : 'warning'
       );
-      if (result.errors.length > 0) {
-        console.warn('import errors', result.errors);
+      if (result.errors.length) {
+        addToast(isEn ? `Failed to import ${result.errors.length} entries` : `${result.errors.length} 条导入失败`, 'error');
       }
       onImported();
       onClose();
@@ -94,7 +105,7 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
       onMouseDown={startWindowDragFromBackdrop}
     >
       <div
-        className="glass-card w-full max-w-lg rounded-3xl p-6"
+        className="glass-card w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-3xl p-6"
         style={{
           background: 'var(--glass-bg)',
           backdropFilter: 'blur(12px)',
@@ -109,7 +120,7 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
             <Upload size={16} style={{ color: 'var(--mint)' }} />
             {isEn ? 'Import Entries' : '导入账号'}
           </h3>
-          <button onClick={onClose} className="text-[var(--moon-faint)] hover:text-[var(--moon)]">
+          <button disabled={importing} onClick={onClose} className="text-[var(--moon-faint)] hover:text-[var(--moon)]">
             <X size={16} />
           </button>
         </div>
@@ -148,6 +159,31 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
               <span className="text-[var(--mint)]">{isEn ? `${rows.length} entries` : `${rows.length} 条`}</span>
             </div>
 
+            <div className="mb-3 space-y-2 max-h-36 overflow-y-auto">
+              {[...targets].map(([source, target]) => (
+                <label key={source} className="flex items-center gap-3 text-xs text-[var(--moon-dim)]">
+                  <span className="flex-1 truncate" title={source}>
+                    {source ? source + ' →' : (isEn ? 'Import into' : '导入到')}
+                  </span>
+                  <select
+                    className="rune-input w-3/5 px-3 py-2"
+                    disabled={importing}
+                    value={target}
+                    onChange={(e) => changeTargets(new Map(targets).set(source, Number(e.target.value)))}
+                  >
+                    <option value={0} disabled>{isEn ? 'Choose destination' : '选择目标空间'}</option>
+                    {spaces.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
+                    {targets.size > 1 && <option value={-1}>{isEn ? 'Skip this space' : '跳过此空间'}</option>}
+                  </select>
+                </label>
+              ))}
+            </div>
+            {tooDeep && (
+              <p className="mb-3 text-xs text-[var(--warning)]">
+                {isEn ? 'Folder paths can have up to 3 levels. Edit the file or skip that space.' : '文件夹路径最多三级，请修改文件或跳过对应空间。'}
+              </p>
+            )}
+
             <div
               className="max-h-60 overflow-y-auto rounded-xl border border-[rgba(192,200,216,0.12)]"
             >
@@ -158,20 +194,24 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
                     <th className="px-3 py-2 text-left text-[var(--moon-faint)]">{isEn ? 'Title' : '标题'}</th>
                     <th className="px-3 py-2 text-left text-[var(--moon-faint)]">{isEn ? 'Username' : '账号'}</th>
                     <th className="px-3 py-2 text-left text-[var(--moon-faint)]">{isEn ? 'Website' : '网站'}</th>
+                    <th className="px-3 py-2 text-left text-[var(--moon-faint)]">{isEn ? 'Folder' : '文件夹'}</th>
+                    {targets.size > 1 && <th className="px-3 py-2 text-left text-[var(--moon-faint)]">{isEn ? 'Source' : '来源空间'}</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.slice(0, 50).map((r, i) => (
+                  {selected.slice(0, 50).map((r, i) => (
                     <tr key={i} className="border-t border-[rgba(192,200,216,0.06)]">
                       <td className="px-3 py-1.5 text-[var(--moon-faint)]">{i + 1}</td>
                       <td className="px-3 py-1.5 text-[var(--moon)] truncate max-w-28">{r.title || '—'}</td>
                       <td className="px-3 py-1.5 text-[var(--moon)] truncate max-w-28">{r.username || '—'}</td>
                       <td className="px-3 py-1.5 text-[var(--moon-faint)] truncate max-w-32">{r.website || '—'}</td>
+                      <td className="px-3 py-1.5 text-[var(--moon-dim)]" title={r.folder}>{r.folder || '—'}</td>
+                      {targets.size > 1 && <td className="px-3 py-1.5 text-[var(--moon-dim)]">{r.space || '—'}</td>}
                     </tr>
                   ))}
-                  {rows.length > 50 && (
-                    <tr><td colSpan={4} className="px-3 py-2 text-center text-[var(--moon-faint)]">
-                      {isEn ? `... and ${rows.length - 50} more` : `... 还有 ${rows.length - 50} 条`}
+                  {selected.length > 50 && (
+                    <tr><td colSpan={targets.size > 1 ? 6 : 5} className="px-3 py-2 text-center text-[var(--moon-faint)]">
+                      {isEn ? `... and ${selected.length - 50} more` : `... 还有 ${selected.length - 50} 条`}
                     </td></tr>
                   )}
                 </tbody>
@@ -179,7 +219,7 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
             </div>
 
             {/* 重复处理 */}
-            {duplicates > 0 && (
+            {ready && duplicates !== null && duplicates > 0 && (
               <div className="mt-4 p-3 rounded-xl" style={{ background: 'rgba(212,112,112,0.08)' }}>
                 <div className="flex items-center gap-2 text-xs font-semibold mb-2" style={{ color: '#D47070' }}>
                   <AlertTriangle size={13} />
@@ -187,13 +227,13 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
                 </div>
                 <div className="flex gap-2">
                   {([
-                    ['ask', isEn ? 'Ask (recommended)' : '逐条询问（推荐）'],
                     ['all_skip', isEn ? 'Skip all' : '全部跳过'],
                     ['all_replace', isEn ? 'Replace all' : '全部覆盖'],
                     ['all_both', isEn ? 'Keep both' : '两者都保留'],
                   ] as [ConflictMode, string][]).map(([v, label]) => (
                     <button
                       key={v}
+                      disabled={importing}
                       onClick={() => setMode(v)}
                       className={`flex-1 text-[11px] px-2 py-1.5 rounded-lg border transition-all ${
                         mode === v
@@ -226,11 +266,11 @@ export function ImportModal({ onClose, onImported }: ImportModalProps) {
               </button>
               <button
                 onClick={doImport}
-                disabled={importing}
+                disabled={importing || !ready || duplicates === null}
                 className="flex-1 px-4 py-2.5 rounded-xl font-semibold text-sm transition-all disabled:opacity-40"
                 style={{ background: 'rgba(125,211,192,0.2)', color: 'var(--mint)' }}
               >
-                {importing ? (isEn ? 'Importing...' : '导入中…') : (isEn ? `Import ${rows.length}` : `导入 ${rows.length} 条`)}
+                {importing ? (isEn ? 'Importing...' : '导入中…') : (isEn ? `Import ${selected.length}` : `导入 ${selected.length} 条`)}
               </button>
             </div>
           </>

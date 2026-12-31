@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ArrowRight, CheckCircle2, Globe2, KeyRound, Link2Off, RotateCw, Save, Search, ShieldCheck } from 'lucide-react';
-import type { Account, FillMode } from '../../shared/browser';
+import type { FillMode } from '../../shared/browser';
+import type { SpaceAccount as Account, SpaceOption } from './spaces';
 import { connect, probe, send } from './connection';
-import { CredentialEditor, type Editor } from './CredentialEditor';
+import { CredentialEditor, prepareDraft, type Editor } from './CredentialEditor';
 import { assertCurrentPage, captureLogin, currentPage, currentTab, fill, type Page } from './vault';
 
 const messages: Record<string, string> = {
@@ -32,6 +33,8 @@ function matchPriority({ candidate }: Account) {
 function Popup() {
   const [page, setPage] = useState<Page>();
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [spaces, setSpaces] = useState<SpaceOption[]>([]);
+  const [spaceId, setSpaceId] = useState<number>();
   const [recent, setRecent] = useState<number>();
   const [error, setError] = useState('');
   const [paired, setPaired] = useState(false);
@@ -55,14 +58,17 @@ function Popup() {
     }
     setAccounts([]);
     setConfirm(undefined);
+    setSpaces([]);
+    setSpaceId(undefined);
     setError(messages[code] || messages.failed);
   }
 
-  async function load(code?: string, notice = '') {
+  async function load(code?: string, notice = '', filter?: number) {
     setEditor(undefined);
     setBusy(true);
     setError('');
     setDone(notice);
+    setSpaceId(filter);
     setAccounts([]);
     setConfirm(undefined);
     setQuery('');
@@ -89,7 +95,7 @@ function Popup() {
       const active = await currentTab();
       const [target, reply] = await Promise.all([
         currentPage(active),
-        send(token, { action: 'list', origin: active.origin }),
+        send(token, { action: 'list', origin: active.origin, ...(filter && { spaceId: filter }) }),
       ]);
       setPage(target);
       if ('connected' in reply) {
@@ -101,6 +107,7 @@ function Popup() {
       if (!('accounts' in reply)) throw new Error('failed');
       setPaired(true);
       if (reply.pairingId) setPairingId(reply.pairingId);
+      setSpaces(reply.spaces ?? []);
       const { recent: last } = await chrome.storage.session.get('recent');
       if (last && target.tabId === last.tabId && target.origin === last.origin &&
           Date.now() - last.time < 180000) {
@@ -127,18 +134,12 @@ function Popup() {
     setBusy(true);
     setDone('');
     try {
-      const { token } = await chrome.storage.local.get('token');
-      await assertCurrentPage(page);
-      const reply = await send(token, { action: 'prepareSave', origin: page.origin,
-        targetId: account?.id, candidate: account?.candidate?.approval });
-      if (!('draft' in reply)) throw new Error('incompatible');
-      const target = reply.draft.choices[0];
-      if (account && (target?.id !== account.id || target.username !== account.username || target.title !== account.title)) {
-        throw new Error('mismatch');
-      }
-      await assertCurrentPage(page);
+      const destination = account?.spaceId ?? spaceId ?? (spaces.length === 1 ? spaces[0].id : undefined);
+      const draft = destination || account || !spaces.length
+        ? await prepareDraft(page, destination, account) : undefined;
+      if (!draft) await assertCurrentPage(page);
       const captured = account ? undefined : await captureLogin(page);
-      setEditor({ draft: reply.draft, targetId: account?.id, captured });
+      setEditor({ draft, spaces: draft?.spaces ?? spaces, targetId: account?.id, captured });
     } catch (error) {
       writeFailure(error);
     } finally {
@@ -146,18 +147,21 @@ function Popup() {
     }
   }
 
-  async function searchAccounts() {
+  async function searchAccounts(filter?: number) {
     if (!page || busy || !query.trim()) return;
     setBusy(true);
     setDone('');
     setAccounts([]);
     setMore(false);
+    setSpaceId(filter);
     try {
       await assertCurrentPage(page);
       const { token } = await chrome.storage.local.get('token');
-      const reply = await send(token, { action: 'search', origin: page.origin, query: query.trim() });
+      const reply = await send(token, { action: 'search', origin: page.origin, query: query.trim(),
+        ...(filter && { spaceId: filter }) });
       if (!('accounts' in reply)) throw new Error('failed');
       setAccounts(reply.accounts.sort((a, b) => matchPriority(a) - matchPriority(b)));
+      setSpaces(reply.spaces ?? []);
       setSearching(true);
       setMore(!!reply.more);
     } catch (e) {
@@ -179,7 +183,7 @@ function Popup() {
     setDone('');
     try {
       const { token } = await chrome.storage.local.get('token');
-      const saved = await fill(page, token, account.id, mode, candidate?.approval);
+      const saved = await fill(page, token, account.id, mode, candidate?.approval, account.spaceId);
       const message = mode === 'otp' ? '已填写动态验证码' : '已填写登录信息';
       setDone(candidate ? (saved ? message + '，已关联当前网站' : message + '，关联未保存') : message);
       setRecent(account.id);
@@ -196,6 +200,13 @@ function Popup() {
     }
   }
 
+  // Identical cards in the same space need the same record number as the editor.
+  const identity = (a: Account) => JSON.stringify([a.spaceId, a.title, a.username]);
+  const identities = new Map<string, number>();
+  for (const account of accounts) {
+    const key = identity(account);
+    identities.set(key, (identities.get(key) ?? 0) + 1);
+  }
   const login = page?.form.login;
   const otp = page?.form.otp;
   return <main>
@@ -227,18 +238,29 @@ function Popup() {
       <button className="primary" disabled={!/^[0-9a-f]{32}$/.test(input.trim())}>配对 <ArrowRight size={15} /></button>
     </form>}
     {editor && page && <CredentialEditor page={page} editor={editor} busy={busy} setBusy={setBusy}
-      cancel={() => setEditor(undefined)} fail={writeFailure} finish={message => load(undefined, message)} />}
+      cancel={() => setEditor(undefined)} fail={writeFailure} finish={(message, destination) => load(undefined, message, spaceId ? destination : undefined)} />}
     {!editor && <>
-    {paired && page && !error && !confirm && <form className="lookup" onSubmit={e => { e.preventDefault(); void searchAccounts(); }}>
+    {paired && page && !error && !confirm && spaces.length > 1 &&
+      <select className="space-filter" aria-label="筛选空间" value={spaceId ?? ''} disabled={busy}
+        onChange={event => {
+          const next = Number(event.target.value) || undefined;
+          if (searching && query.trim()) void searchAccounts(next);
+          else void load(undefined, '', next);
+        }}>
+        <option value="">全部空间</option>
+        {spaces.map(space => <option key={space.id} value={space.id}>{space.name}</option>)}
+      </select>}
+    {paired && page && !error && !confirm && <form className="lookup" onSubmit={e => { e.preventDefault(); void searchAccounts(spaceId); }}>
       <input type="search" placeholder="搜索标题、用户名或网址" aria-label="搜索账号" autoComplete="off"
         maxLength={128} value={query} disabled={busy} onChange={e => setQuery(e.target.value)} />
       <button disabled={busy || !query.trim()} aria-label="搜索" title="搜索"><Search size={16} /></button>
-      {searching && <button type="button" disabled={busy} onClick={() => void load()}>返回</button>}
+      {searching && <button type="button" disabled={busy} onClick={() => void load(undefined, '', spaceId)}>返回</button>}
     </form>}
     {paired && page && !error && !busy && !accounts.length && !done && <p>{searching ? '未搜到账号' : '此网站没有匹配的账号'}</p>}
     {more && !confirm && <p>仅显示前 30 条，请缩小搜索范围。</p>}
     {confirm && page && <article className="confirmation" aria-label="确认填写">
       <strong>{confirm.mode === 'otp' ? '确认填写动态验证码？' : '确认填写登录信息？'}</strong>
+      {confirm.account.spaceName && <div className="space-label"><bdi>{confirm.account.spaceName}</bdi></div>}
       <p><bdi>{confirm.account.title}</bdi> · <bdi>{confirm.account.username}</bdi></p>
       {confirm.account.candidate?.related
         ? <p>已保存网站 <bdi>{confirm.account.candidate.related}</bdi></p>
@@ -251,8 +273,10 @@ function Popup() {
     {done && <div className="done" role="status"><CheckCircle2 size={16} />{done}</div>}
     {!confirm && <section>
       {accounts.map(a => <article key={a.id}>
+        {a.spaceName && <div className="space-label"><bdi>{a.spaceName}</bdi></div>}
         <div className="identity">
           <strong><bdi>{a.title || a.username || '未命名账号'}</bdi></strong>
+          {(identities.get(identity(a)) ?? 0) > 1 && <small>#{a.id}</small>}
           {a.id === recent && <small>刚刚使用</small>}
           <button className="edit-password" disabled={busy} onClick={() => void edit(a)}>更新密码</button>
         </div>

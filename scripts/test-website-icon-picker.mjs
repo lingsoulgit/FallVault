@@ -216,7 +216,8 @@ const saveCalls = [];
 let completeSave;
 const loadedSnapshot = { current: { website: 'https://www.navicat.com', images: ['data:image/png;base64,already-loaded'] } };
 const saveContext = { exports: {}, getWebsiteDomain, DOMAIN_INITIAL_ICON, isEditing:false, isEn:false,editingEntry:null,
-  form:{title:'Navicat',website:'https://www.navicat.com'}, customIcon:'https://icons.duckduckgo.com/ip3/navicat.com.ico',
+  tagsReady: true, siteText: '', httpsOrigin: value => new URL(value).origin, maxSites: 1,
+  form:{space_id: 2, title:'Navicat',website:'https://www.navicat.com'}, customIcon:'https://icons.duckduckgo.com/ip3/navicat.com.ico',
   iconDomain:{current:'navicat.com'},iconPreview:{icon:'https://icons.duckduckgo.com/ip3/navicat.com.ico',url:'data:image/x-icon;base64,selected'},
   loadedIconCandidates: loadedSnapshot,customFields:[],selectedTags:[],attachments:[],
   createEntry(...args) { saveCalls.push(args);return new Promise((resolve)=>{completeSave=resolve;}); },
@@ -225,6 +226,7 @@ const saveContext = { exports: {}, getWebsiteDomain, DOMAIN_INITIAL_ICON, isEdit
 vm.runInNewContext(compile('export const handleSave = '+handlers.handleSave),saveContext);
 const saving = saveContext.exports.handleSave();
 assert.equal(saveCalls.length,1,'saving must not wait for pending picker requests');
+assert.equal(saveCalls[0][0].space_id, 2);
 assert.deepEqual([...saveCalls[0][4]],['data:image/png;base64,already-loaded']);
 loadedSnapshot.current.images.push('data:image/png;base64,completed-later');
 assert.equal(saveCalls[0][4].length,1,'the modal passes a frozen candidate snapshot');

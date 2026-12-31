@@ -467,6 +467,60 @@ test('duplicate logins require selecting a record and a page change cancels the 
   window.close();
 });
 
+test('space filter and editor keep duplicate accounts distinct when changing destination', async () => {
+  const spaces = [{ id: 1, name: '默认空间' }, { id: 2, name: 'Work' }, { id: 3, name: 'Empty' }];
+  const accounts = [1, 2, 2].map((spaceId, index) => ({
+    id: index + 1, title: 'Login', username: 'bob', website: origin, hasPassword: true,
+    spaceId, spaceName: spaces[spaceId - 1].name,
+  }));
+  const writes = [];
+  const { open } = simulate(null, origin, msg => {
+    const matches = accounts.filter(a => !msg.spaceId || a.spaceId === msg.spaceId);
+    if (msg.action === 'list' || msg.action === 'search') return { spaces, accounts: matches };
+    if (msg.action === 'prepareSave') {
+      assert.ok(msg.spaceId);
+      return { draft: { choices: matches, spaces, spaceId: msg.spaceId, approval: 'space-' + msg.spaceId } };
+    }
+    writes.push(msg);
+    return { saved: 'created', id: 4 };
+  });
+  const page = await open('<input name=username value=bob><input type=password value=sample>');
+  const { doc, window } = page;
+  const choose = (label, value) => {
+    const select = doc.querySelector(`[aria-label="${label}"]`);
+    select.value = value;
+    select.dispatchEvent(new window.Event('change', { bubbles: true }));
+  };
+  try {
+    assert.deepEqual([...doc.querySelectorAll('.space-label')].map(el => el.textContent), ['默认空间', 'Work', 'Work']);
+    choose('筛选空间', '2');
+    await waitFor(() => doc.querySelectorAll('article').length === 2);
+    assert.deepEqual([...doc.querySelectorAll('.identity small')].map(el => el.textContent), ['#2', '#3']);
+    choose('筛选空间', '');
+    await waitFor(() => doc.querySelectorAll('article').length === 3);
+    doc.querySelector('.save-account').click();
+    await waitFor(() => doc.querySelector('.editor'));
+    assert.equal(doc.querySelector('.editor .primary').disabled, true);
+    choose('保存到', '2');
+    await waitFor(() => doc.querySelector('[aria-label="要更新的账号"]'));
+    assert.equal(doc.querySelector('.editor .primary').disabled, true);
+    choose('要更新的账号', '3');
+    await waitFor(() => !doc.querySelector('.editor .primary').disabled);
+    choose('保存到', '3');
+    await waitFor(() => doc.querySelector('[aria-label="标题"]'));
+    assert.equal(doc.querySelector('[aria-label="要更新的账号"]'), null);
+    doc.querySelector('.editor .primary').click();
+    await waitFor(() => doc.querySelector('.done'));
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].spaceId, 3);
+    assert.equal(writes[0].approval, 'space-3');
+    assert.equal(writes[0].id, undefined);
+    assert.equal(writes[0].username, 'bob');
+  } finally {
+    window.close();
+  }
+});
+
 test('built popup and desktop agree on exact aliases, reselecting duplicates and unchanged passwords', async () => {
   const { browserRequest, BrowserApprovals } = await import('../../src/lib/browserVault.ts');
   const { DatabaseSync } = await import('node:sqlite');

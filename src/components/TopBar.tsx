@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Search, Plus, Moon, Sun, Globe, Download, Upload, FileSpreadsheet, FileText, FileJson, FileCode2, FileInput, Trash2 } from 'lucide-react';
+import { Search, Plus, Moon, Sun, Globe, Download, Upload, FileSpreadsheet, FileText, FileJson, FileCode2, FileInput, Trash2, ListChecks } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { THEMES } from '@/types';
@@ -12,16 +12,17 @@ import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile, mkdir } from '@tauri-apps/plugin-fs';
 import { basename } from '@tauri-apps/api/path';
 import { emptyTrash } from '@/lib/db';
-import { TRASH_VIEW_ID } from '@/lib/constants';
+import { FAVORITES_VIEW_ID, TRASH_VIEW_ID } from '@/lib/constants';
 
 export function TopBar() {
   const {
     searchQuery, setSearchQuery, settings, updateSettings, selectedFolderId,
-    trashEntries, refreshAll, setConfirmDialog,
+    trashEntries, refreshAll, setConfirmDialog, selecting, setSelecting, isLoading, entries, favorites, selectedSpaceId, spaces,
   } = useAppStore();
   const { addToast } = useToastStore();
   const t = (k: LangKey) => translate(settings.language, k);
   const isEn = settings.language === 'en';
+  const exportCount = (selectedFolderId === FAVORITES_VIEW_ID ? favorites : entries).length;
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -70,6 +71,7 @@ export function TopBar() {
   const exportMenuPanelRef = useRef<HTMLDivElement>(null);
 
   // 导入菜单定位
+  const importPanelRef = useRef<HTMLDivElement>(null);
   const importMenuRef = useRef<HTMLDivElement>(null);
   const [importMenuPos, setImportMenuPos] = useState<{ top: number; right: number } | null>(null);
 
@@ -102,7 +104,7 @@ export function TopBar() {
     }
     const onDocClick = (e: MouseEvent) => {
       const el = e.target as HTMLElement;
-      if (importMenuRef.current && !importMenuRef.current.contains(el)) setImportOpen(false);
+      if (!importMenuRef.current?.contains(el) && !importPanelRef.current?.contains(el)) setImportOpen(false);
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
@@ -110,7 +112,8 @@ export function TopBar() {
 
   const handleExport = async (format: 'xlsx' | 'txt' | 'csv' | 'json') => {
     const state = useAppStore.getState();
-    const entries = state.entries;
+    if (state.isLoading) return;
+    const entries = state.selectedFolderId === FAVORITES_VIEW_ID ? state.favorites : state.entries;
     if (entries.length === 0) {
       addToast(isEn ? 'No entries to export' : '当前没有可导出的账号', 'warning');
       return;
@@ -227,7 +230,7 @@ export function TopBar() {
           ref={searchRef}
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder={t('searchPlaceholder')}
+          placeholder={isEn ? 'Search all spaces' : '搜索全部空间'}
           className="rune-input w-full pl-10 pr-9 py-2.5 text-sm"
         />
         {searchQuery && (
@@ -241,6 +244,11 @@ export function TopBar() {
       </div>
 
       <div className="flex items-center gap-2 ml-auto">
+        <button type="button" onClick={() => setSelecting(!selecting)} aria-pressed={selecting}
+          disabled={!selecting && !exportCount} title={isEn ? 'Select accounts' : '批量选择账号'}
+          className="rune-btn rounded-xl p-2.5 text-[var(--moon-dim)] hover:text-[var(--moon)] disabled:opacity-40 aria-pressed:text-[var(--mint)]">
+          <ListChecks size={17} />
+        </button>
         <button
           onClick={toggleLanguage}
           className="rune-btn p-2.5 rounded-xl text-[var(--moon-dim)] hover:text-[var(--moon)]"
@@ -268,6 +276,7 @@ export function TopBar() {
           </button>
           {importOpen && createPortal(
             <div
+              ref={importPanelRef}
               className="fixed z-[90] w-60 p-1.5 rounded-2xl"
               style={{
                 position: 'fixed',
@@ -284,13 +293,13 @@ export function TopBar() {
                 className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm text-[var(--moon)] hover:bg-[rgba(210,210,220,0.1)] transition-all"
               >
                 <FileText size={15} style={{ color: 'var(--mint)' }} />
-                {isEn ? 'Import backup (.fvault)' : '导入备份 (.fvault)'}
+                {isEn ? 'Import account file' : '导入账号文件'}
               </button>
               <button
                 onClick={async () => {
                   setImportOpen(false);
                   try {
-                    const { imported, skipped } = await importBrowserCsv();
+                    const { imported, skipped } = await importBrowserCsv(selectedSpaceId ?? 1);
                     addToast(
                       isEn ? `Imported ${imported} accounts${skipped ? ` (${skipped} skipped)` : ''}` : `已导入 ${imported} 个账号${skipped ? `（跳过 ${skipped} 个）` : ''}`,
                       'success'
@@ -314,7 +323,7 @@ export function TopBar() {
         <div className="relative" ref={exportMenuRef}>
           <button
             onClick={() => setExportOpen(!exportOpen)}
-            disabled={exporting}
+            disabled={exporting || isLoading}
             className="rune-btn p-2.5 rounded-xl text-[var(--moon-dim)] hover:text-[var(--moon)] disabled:opacity-40"
             title={isEn ? 'Export entries' : '导出账号'}
           >
@@ -340,11 +349,12 @@ export function TopBar() {
               }}
               >
                 <div className="px-3 py-2 text-[11px] text-[var(--moon-faint)]">
-                  {isEn ? `Export ${useAppStore.getState().entries.length} entries` : `导出 ${useAppStore.getState().entries.length} 个账号`}
+                  {selectedSpaceId && <div className="truncate text-[var(--mint)]">{spaces.find(s => s.id === selectedSpaceId)?.name}</div>}
+                  {isEn ? `Export ${exportCount} entries` : `导出 ${exportCount} 个账号`}
                 </div>
                 <button
                   onClick={() => handleExport('xlsx')}
-                  disabled={exporting}
+                  disabled={exporting || isLoading}
                   className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm text-[var(--moon)] hover:bg-[rgba(210,210,220,0.1)] transition-all disabled:opacity-40"
                 >
                   <FileSpreadsheet size={15} style={{ color: 'var(--success)' }} />
@@ -352,7 +362,7 @@ export function TopBar() {
                 </button>
                 <button
                   onClick={() => handleExport('csv')}
-                  disabled={exporting}
+                  disabled={exporting || isLoading}
                   className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm text-[var(--moon)] hover:bg-[rgba(210,210,220,0.1)] transition-all disabled:opacity-40"
                 >
                   <FileCode2 size={15} style={{ color: 'var(--mint)' }} />
@@ -360,7 +370,7 @@ export function TopBar() {
                 </button>
                 <button
                   onClick={() => handleExport('json')}
-                  disabled={exporting}
+                  disabled={exporting || isLoading}
                   className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm text-[var(--moon)] hover:bg-[rgba(210,210,220,0.1)] transition-all disabled:opacity-40"
                 >
                   <FileJson size={15} style={{ color: 'var(--warning)' }} />
@@ -368,7 +378,7 @@ export function TopBar() {
                 </button>
                 <button
                   onClick={() => handleExport('txt')}
-                  disabled={exporting}
+                  disabled={exporting || isLoading}
                   className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm text-[var(--moon)] hover:bg-[rgba(210,210,220,0.1)] transition-all disabled:opacity-40"
                 >
                   <FileText size={15} style={{ color: 'var(--moon-dim)' }} />

@@ -1,4 +1,4 @@
-import type { VaultReply, VaultRequest } from '../../shared/browser.ts';
+import type { SpaceReply as VaultReply, SpaceRequest as VaultRequest } from './spaces.ts';
 
 const HOST = 'com.fall.fallvault';
 type AuthenticatedRequest = Exclude<VaultRequest, { action: 'probe' }>;

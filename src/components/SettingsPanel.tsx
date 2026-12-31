@@ -15,7 +15,7 @@ import { useToastStore } from '@/stores/toastStore';
 import { useIntegrityStore } from '@/stores/integrityStore';
 import { useState, useEffect } from 'react';
 import { GITHUB_BACKUP_SCHEDULE_EVENT, getDataDir, getNextGithubBackupAt } from '@/lib/backupManager';
-import { clearVaultChangeMarker, getVaultChangeMarker, markVaultChanged, setLastGithubBackupAt } from '@/lib/vaultChange';
+import { clearVaultChangeMarker, getGithubBackupResult, getVaultChangeMarker, markVaultChanged, recordGithubBackupResult, GITHUB_BACKUP_RESULT_EVENT } from '@/lib/vaultChange';
 import { startWindowDragFromBackdrop } from '@/lib/windowDrag';
 
 export function SettingsPanel() {
@@ -48,6 +48,9 @@ export function SettingsPanel() {
   const [ghSaveName, setGhSaveName] = useState(''); // 保存时的令牌名字
   const [ghSaveToken, setGhSaveToken] = useState(''); // 保存时的令牌值
   const [ghLastBackup, setGhLastBackup] = useState<{ repo: string; time: string } | null>(null);
+  const ghRepo = settings.githubAutoBackup.repo;
+  const [ghResult, setGhResult] = useState(() => getGithubBackupResult(ghRepo));
+  const backupTime = (at: number) => new Date(at).toLocaleString(isEn ? 'en-US' : 'zh-CN');
   const [ghNextBackupAt, setGhNextBackupAt] = useState<number | null>(() => getNextGithubBackupAt());
   const [dataDir, setDataDir] = useState<string>('');
   const [capturing, setCapturing] = useState(false);
@@ -183,6 +186,12 @@ export function SettingsPanel() {
     setGhSelectedTokenLabel(cfg.tokenLabel || '');
     setGhSelectedRepo(cfg.repo || '');
   }, []);
+  useEffect(() => {
+    const refreshResult = () => setGhResult(getGithubBackupResult(ghRepo));
+    refreshResult();
+    window.addEventListener(GITHUB_BACKUP_RESULT_EVENT, refreshResult);
+    return () => window.removeEventListener(GITHUB_BACKUP_RESULT_EVENT, refreshResult);
+  }, [ghRepo]);
   useEffect(() => {
     const updateNextBackup = (event: Event) => {
       const nextAt = (event as CustomEvent<number | null>).detail;
@@ -1237,13 +1246,40 @@ export function SettingsPanel() {
                 ? `Changes settle for 3 minutes. Uploads are at least one selected interval apart; unchanged vaults are skipped. The latest ${settings.githubAutoBackup.maxBackups} backups are kept.`
                 : `修改后等待 3 分钟；两次上传至少间隔所选时长，无变化会跳过。GitHub 保留最近 ${settings.githubAutoBackup.maxBackups} 份。`}
             </div>
-            <div className="mt-2 rounded-xl bg-[rgba(125,211,192,0.07)] px-3 py-2 text-xs text-[var(--moon-dim)]">
+            <div role="status" className="mt-2 grid grid-cols-[auto_1fr] gap-y-1 gap-x-1 rounded-xl bg-[rgba(125,211,192,0.07)] px-3 py-2 text-xs text-[var(--moon-dim)]">
+              <span>{isEn ? 'Last backup:' : '上次备份：'}</span>
+              <div className="flex flex-wrap items-center gap-x-2 font-medium text-[var(--moon)]">
+                {ghResult ? backupTime(ghResult.at) : (isEn ? 'No backup history' : '暂无备份记录')}
+                {ghResult && (
+                  <span className={ghResult.ok ? 'text-emerald-300' : 'text-red-300'}>
+                    {ghResult.source === 'auto' && (isEn ? 'Auto · ' : '自动 · ')}
+                    {ghResult.source === 'manual' && (isEn ? 'Manual · ' : '手动 · ')}
+                    {ghResult.ok ? (isEn ? 'Success' : '成功') : (isEn ? 'Failed' : '失败')}
+                  </span>
+                )}
+              </div>
+              {ghResult && !ghResult.ok && (
+                <>
+                  <span>{isEn ? 'Last success:' : '最近成功：'}</span>
+                  <span className="font-medium text-[var(--moon)]">
+                    {ghResult.lastSuccessAt ? backupTime(ghResult.lastSuccessAt) : (isEn ? 'None yet' : '暂无成功记录')}
+                  </span>
+                  <span>{isEn ? 'Reason:' : '失败原因：'}</span>
+                  <span
+                    className="min-w-0 truncate font-medium text-red-200 cursor-help"
+                    title={ghResult.reason}
+                    aria-label={ghResult.reason}
+                  >
+                    {ghResult.reason}
+                  </span>
+                </>
+              )}
               <span>{isEn ? 'Next backup: ' : '下次备份：'}</span>
               <span className="font-medium text-[var(--moon)]">
                 {!settings.githubAutoBackup.enabled
                   ? (isEn ? 'Auto backup is off' : '自动备份未开启')
                   : ghNextBackupAt
-                    ? new Date(ghNextBackupAt).toLocaleString(isEn ? 'en-US' : 'zh-CN')
+                    ? backupTime(ghNextBackupAt)
                     : (isEn ? 'Waiting for vault changes' : '等待数据变化')}
               </span>
             </div>
@@ -1259,8 +1295,8 @@ export function SettingsPanel() {
             {ghLastBackup && (
               <div className="mb-3 text-xs font-medium text-[var(--moon-dim)]">
                 {isEn
-                  ? `Last backup: ${ghLastBackup.repo} @ ${ghLastBackup.time}`
-                  : `上次备份：${ghLastBackup.repo} · ${ghLastBackup.time}`}
+                  ? `Last manual success: ${ghLastBackup.repo} @ ${ghLastBackup.time}`
+                  : `最近手动备份成功：${ghLastBackup.repo} · ${ghLastBackup.time}`}
               </div>
             )}
 
@@ -1274,9 +1310,18 @@ export function SettingsPanel() {
                   setGhBusy(true);
                   try {
                     // 先直接基于当前保险库生成一份加密备份（不依赖本地已有文件）
-                    const { createBackup } = await import('@/lib/backupManager');
+                    const { createBackup, getLastBackupFailure } = await import('@/lib/backupManager');
                     const made = await createBackup();
-                    if (!made) { addToast(isEn ? 'Failed to build backup (unlocked?)' : '生成备份失败（请确认已解锁）', 'warning'); return; }
+                    if (!made) {
+                      recordGithubBackupResult(
+                        cfg.repo,
+                        'manual',
+                        false,
+                        getLastBackupFailure() || '本地备份文件生成失败，请确认已解锁且数据文件夹可用',
+                      );
+                      addToast(isEn ? 'Failed to build backup (unlocked?)' : '生成备份失败（请确认已解锁）', 'warning');
+                      return;
+                    }
                     const { invoke } = await import('@tauri-apps/api/core');
                     const token = await invoke<string>('github_cred_get', { label: cfg.tokenLabel });
                     const msg = await invoke<string>('github_upload_backup', {
@@ -1289,10 +1334,11 @@ export function SettingsPanel() {
                     const nextLastBackup = { repo: cfg.repo, time: new Date().toLocaleString() };
                     setGhLastBackup(nextLastBackup);
                     await persistGhIndex(ghTokens, nextLastBackup);
-                    setLastGithubBackupAt(cfg.repo);
+                    recordGithubBackupResult(cfg.repo, 'manual', true);
                     clearVaultChangeMarker(changeMarker);
                     addToast(msg, 'success');
                   } catch (e: any) {
+                    recordGithubBackupResult(cfg.repo, 'manual', false, String(e?.message || e).replace(/^Error:\s*/, ''));
                     addToast(isEn ? `Backup failed: ${String(e)}` : `备份失败：${String(e)}`, 'error');
                   } finally { setGhBusy(false); }
                 }}

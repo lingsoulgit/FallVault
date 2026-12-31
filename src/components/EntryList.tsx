@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react';
+import { MoveEntriesDialog } from './MoveEntriesDialog';
 import { DragDropProvider, DragOverlay } from '@dnd-kit/react';
 import type { DragEndEvent } from '@dnd-kit/react';
 import { isSortable } from '@dnd-kit/react/sortable';
@@ -19,11 +21,29 @@ function reorderVisibleItems<T extends { id: number }>(allItems: T[], visibleBef
 export function EntryList() {
   const {
     entries, isLoading, searchQuery, selectedFolderId, favorites,
-    setEntries, setFavorites, refreshAll,
+    setEntries, setFavorites, refreshAll, selecting, setSelecting, selectedSpaceId, selectedTagId,
+    moveRequest, openMoveEntries, closeMoveEntries, settings,
   } = useAppStore();
   const { addToast } = useToastStore();
 
   const displayEntries = selectedFolderId === FAVORITES_VIEW_ID ? favorites : entries;
+
+  const [selection, setSelection] = useState<Set<number>>(new Set());
+  const en = settings.language === 'en';
+  const selected = displayEntries.filter(entry => selection.has(entry.id)).map(entry => entry.id);
+  useEffect(() => {
+    setSelection(new Set());
+    closeMoveEntries();
+  }, [selectedSpaceId, selectedFolderId, selectedTagId, searchQuery, selecting, closeMoveEntries]);
+
+  function toggle(id: number) {
+    setSelection(current => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
 
   const handleDragEnd = async (event: DragEndEvent) => {
     if (event.canceled) return;
@@ -82,6 +102,19 @@ export function EntryList() {
 
   return (
     <div>
+      {moveRequest && <MoveEntriesDialog entries={displayEntries} request={moveRequest} onMoved={() => setSelecting(false)} />}
+      {selecting && (
+        <div className="rune-panel sticky top-0 z-20 mb-3 flex items-center gap-3 px-4 py-2 text-xs text-[var(--moon)]">
+          <label className="flex cursor-pointer items-center gap-2">
+            <input type="checkbox" className="accent-[var(--mint)]" checked={selected.length === displayEntries.length}
+              onChange={e => setSelection(new Set(e.target.checked ? displayEntries.map(entry => entry.id) : []))} />
+            {en ? 'Select all' : '全选'} ({selected.length}/{displayEntries.length})
+          </label>
+          <button className="rune-btn ml-auto px-3 py-2 text-[var(--mint)] disabled:opacity-40"
+            disabled={!selected.length} onClick={() => openMoveEntries(selected)}>{en ? 'Move to…' : '移动到…'}</button>
+          <button className="rune-btn px-3 py-2" onClick={() => setSelecting(false)}>{en ? 'Cancel' : '取消'}</button>
+        </div>
+      )}
       {searchQuery && (
         <div className="text-sm text-[var(--moon-faint)] px-1 pb-3">
           {displayEntries.length > 0
@@ -97,6 +130,9 @@ export function EntryList() {
                 <EntryCard
                   entry={entry}
                   index={i}
+                  selected={selecting ? selection.has(entry.id) : undefined}
+                  onSelect={() => toggle(entry.id)}
+                  dragIds={selecting && selection.has(entry.id) ? selected : undefined}
                   dragHandleRef={handleRef as React.Ref<HTMLButtonElement>}
                 />
               )}

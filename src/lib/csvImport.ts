@@ -2,51 +2,40 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import { createEntry } from './db';
 
-interface CsvRow {
-  [key: string]: string;
-}
-
-// 解析 CSV（支持引号包裹、逗号分隔、首行为表头）
-// Chrome/Edge 导出的密码格式表头示例：
-//   name,url,username,password
-//   url,username,password   （老格式无 name）
-//   name,url,username,password,note
-function parseCsv(text: string): { headers: string[]; rows: CsvRow[] } {
-  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').filter((l) => l.length > 0);
-  if (lines.length === 0) return { headers: [], rows: [] };
-  const parseLine = (line: string): string[] => {
-    const out: string[] = [];
-    let cur = '';
-    let inQ = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (inQ) {
-        if (ch === '"') {
-          if (line[i + 1] === '"') { cur += '"'; i++; }
-          else inQ = false;
-        } else cur += ch;
-      } else {
-        if (ch === '"') inQ = true;
-        else if (ch === ',') { out.push(cur); cur = ''; }
-        else cur += ch;
+// 保留引号内的换行和转义引号，兼容分号分隔的旧文件。
+export function csvParse(text: string): string[][] {
+  const first = text.trimStart().split(/\r?\n/, 1)[0];
+  const delimiter = (first.match(/;/g)?.length ?? 0) > (first.match(/,/g)?.length ?? 0) ? ';' : ',';
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  for (let i = text.startsWith('\uFEFF') ? 1 : 0; i <= text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === undefined) throw new Error('Unclosed CSV quote');
+      if (ch !== '"') cell += ch;
+      else if (text[i + 1] === '"') { cell += '"'; i++; }
+      else quoted = false;
+    } else if (ch === '"' && !cell) {
+      quoted = true;
+    } else if (ch === delimiter || ch === '\n' || ch === '\r' || ch === undefined) {
+      row.push(cell);
+      cell = '';
+      if (ch !== delimiter) {
+        if (row.some((value) => value.trim())) rows.push(row);
+        row = [];
+        if (ch === '\r' && text[i + 1] === '\n') i++;
       }
+    } else {
+      cell += ch;
     }
-    out.push(cur);
-    return out;
-  };
-  const headers = parseLine(lines[0]).map((h) => h.trim().toLowerCase());
-  const rows: CsvRow[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const cells = parseLine(lines[i]);
-    const row: CsvRow = {};
-    headers.forEach((h, idx) => { row[h] = (cells[idx] ?? '').trim(); });
-    rows.push(row);
   }
-  return { headers, rows };
+  return rows;
 }
 
 // 从浏览器导出的 CSV 导入账号（Chrome / Edge 等）
-export async function importBrowserCsv(): Promise<{ imported: number; skipped: number }> {
+export async function importBrowserCsv(spaceId: number | null = 1): Promise<{ imported: number; skipped: number }> {
   const selected = await open({
     multiple: false,
     filters: [{ name: 'CSV', extensions: ['csv'] }],
@@ -54,17 +43,19 @@ export async function importBrowserCsv(): Promise<{ imported: number; skipped: n
   if (!selected || typeof selected !== 'string') return { imported: 0, skipped: 0 };
 
   const text = await readTextFile(selected);
-  const { rows } = parseCsv(text);
+  const [header = [], ...rows] = csvParse(text);
+  const headers = header.map((value) => value.trim().toLowerCase());
   let imported = 0;
   let skipped = 0;
 
-  for (const r of rows) {
-    const username = r['username'] || '';
+  for (const cells of rows) {
+    const r = Object.fromEntries(headers.map((key, i) => [key, cells[i] ?? '']));
+    const username = r.username?.trim() || '';
     const password = r['password'] || '';
     // 没有密码的浏览器行（如信用卡/地址）跳过
     if (!password) { skipped++; continue; }
-    const url = r['url'] || '';
-    const name = r['name'] || '';
+    const url = r.url?.trim() || '';
+    const name = r.name?.trim() || '';
     const title = name || url || username || '未命名';
     const website = url.startsWith('http') ? url : (url ? `https://${url}` : '');
     await createEntry({
@@ -72,7 +63,8 @@ export async function importBrowserCsv(): Promise<{ imported: number; skipped: n
       username,
       password,
       website,
-      notes: '',
+      space_id: spaceId ?? 1,
+      notes: r.note || r.notes || '',
       icon: '',
       folder_id: null,
       is_favorite: false,

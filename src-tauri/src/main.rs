@@ -21,6 +21,7 @@ mod favicon;
 mod icon_assets;
 mod icon_visual;
 mod icon_schema;
+mod spaces;
 use autofill::{start_autofill, AutofillState, FillTarget};
 pub use github_backup::*;
 use screen_capture::{
@@ -427,6 +428,8 @@ fn main() {
             collect_unused_icons,
             normalize_icon_assets,
             migrate_entry_icons,
+            spaces::migrate_spaces,
+            spaces::move_entries,
             commit_icon_recovery,
             prefer_icon_asset,
         ])

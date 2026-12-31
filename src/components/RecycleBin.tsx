@@ -1,4 +1,5 @@
 import { Clock3, Lock, RotateCcw, Trash2 } from 'lucide-react';
+import { SpaceBadge } from './SpaceBadge';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { permanentlyDeleteEntry, restoreEntry } from '@/lib/db';
@@ -87,6 +88,7 @@ export function RecycleBin() {
           </div>
 
           <div className="mt-3 flex items-center gap-1.5 text-[11px] text-[var(--moon-faint)]">
+            <SpaceBadge id={entry.space_id} />
             <Clock3 size={12} />
             <span>
               {isEn ? 'Deleted ' : '删除于 '}

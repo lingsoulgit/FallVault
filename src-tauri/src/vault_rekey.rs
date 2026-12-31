@@ -37,6 +37,7 @@ pub struct RekeyPayload {
 
 #[derive(Deserialize)]
 pub struct RecoveryEntry {
+    space_id: i64,
     id: i64,
     title: String,
     before: [Option<String>; 5],
@@ -169,13 +170,13 @@ async fn apply_recovery(
         let mut query = sqlx::query(
             "UPDATE entries SET username = ?, password = ?, notes = ?, totp_secret = ?, custom_fields = ?, \
              updated_at = datetime('now', 'localtime') \
-             WHERE id = ? AND title = ? AND username IS ? AND password IS ? AND notes IS ? \
+             WHERE id = ? AND space_id = ? AND title = ? AND username IS ? AND password IS ? AND notes IS ? \
              AND totp_secret IS ? AND custom_fields IS ?",
         );
         for value in &row.after {
             query = query.bind(value);
         }
-        query = query.bind(row.id).bind(&row.title);
+        query = query.bind(row.id).bind(row.space_id).bind(&row.title);
         for value in &row.before {
             query = query.bind(value);
         }

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getWebsiteDomain } from './entryIcon';
 import Database from '@tauri-apps/plugin-sql';
-import type { Entry, Folder, Tag, PasswordHistory, Attachment } from '@/types';
+import type { Entry, Folder, Tag, Space, PasswordHistory, Attachment } from '@/types';
 import { getMasterKey, encryptField, decryptField, isEncryptedField } from './crypto';
 import { ENCRYPTED_ENTRY_FIELDS, encryptedFieldLabel } from './entryEncryption';
 import { getDbPath } from './dbPath';
@@ -13,11 +13,22 @@ let databaseReady = false;
 let initializingDatabase: Promise<Database> | undefined;
 
 const INIT_SQL = `
+-- 账号空间
+CREATE TABLE IF NOT EXISTS spaces (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, /* 空间编号 */
+  name TEXT NOT NULL UNIQUE, /* 空间名称 */
+  icon TEXT NOT NULL DEFAULT 'Layers', /* 图标 */
+  color TEXT NOT NULL DEFAULT '#7DD3C0', /* 标识颜色 */
+  sort_order INTEGER NOT NULL DEFAULT 0 /* 显示顺序 */
+);
+INSERT OR IGNORE INTO spaces (id, name) VALUES (1, '默认空间');
+
 -- 分类表
 CREATE TABLE IF NOT EXISTS folders (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
   icon TEXT DEFAULT 'Folder',
+  space_id INTEGER NOT NULL DEFAULT 1, /* 所属空间 */
   parent_id INTEGER DEFAULT NULL,
   sort_order INTEGER DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now', 'localtime')),
@@ -33,10 +44,12 @@ CREATE TABLE IF NOT EXISTS app_metadata (
 -- 标签表
 CREATE TABLE IF NOT EXISTS tags (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  space_id INTEGER NOT NULL DEFAULT 1, /* 所属空间 */
   color TEXT DEFAULT '#7DD3C0',
   sort_order INTEGER DEFAULT 0,
-  created_at TEXT DEFAULT (datetime('now', 'localtime'))
+  created_at TEXT DEFAULT (datetime('now', 'localtime')),
+  UNIQUE (space_id, name)
 );
 
 -- 账号条目表
@@ -52,6 +65,7 @@ CREATE TABLE IF NOT EXISTS entries (
   totp_secret TEXT DEFAULT '',
   icon TEXT DEFAULT 'Lock',
   icon_file TEXT NOT NULL DEFAULT '',
+  space_id INTEGER NOT NULL DEFAULT 1, /* 所属空间 */
   folder_id INTEGER DEFAULT NULL,
   is_favorite INTEGER DEFAULT 0,
   sort_order INTEGER DEFAULT 0,
@@ -171,19 +185,21 @@ async function initializeDatabase(): Promise<Database> {
     await db.execute("INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('tag_sort_order_initialized', '1')");
   }
   await db.execute('CREATE INDEX IF NOT EXISTS idx_entries_deleted_at ON entries(deleted_at)');
+  const legacySpaces = !columns.some(c => c.name === 'space_id');
   // 将仍使用旧默认紫色的“重要”标签迁移为橙色；用户自定义过的颜色保持不变
-  await db.execute(
+  if (legacySpaces) await db.execute(
     "UPDATE tags SET color = ? WHERE name = ? AND color = ?",
     ['#F59E0B', '重要', '#9B8DB5']
   );
   try {
     const report = await invoke<{ migrated: number; schema_changed: boolean }>('migrate_entry_icons', { db: await getDbPath() });
-    if (report.schema_changed) {
+    const upgraded = await invoke<boolean>('migrate_spaces', { db: await getDbPath() });
+    if (report.schema_changed || upgraded) {
       // SQLx caches SELECT * column metadata; use a fresh pool after rebuilding entries.
       db = await Database.load(await getDbPath());
       await db.execute('PRAGMA foreign_keys = ON');
     }
-    if (report.migrated) markVaultChanged();
+    if (report.migrated || upgraded) markVaultChanged();
   } catch (error) { db = null; throw error; }
   databaseReady = true;
   return db;
@@ -202,18 +218,69 @@ export async function checkpointDatabase(): Promise<void> {
   } catch { /* ignore */ }
 }
 
+// === Spaces ===
+export function getSpaces(): Promise<Space[]> {
+  return getDb().select('SELECT * FROM spaces ORDER BY sort_order, id');
+}
+
+export function getEntryCounts(): Promise<{ space_id: number; folder_id: number | null; count: number }[]> {
+  return getDb().select('SELECT space_id, folder_id, COUNT(*) AS count FROM entries WHERE deleted_at IS NULL GROUP BY space_id, folder_id');
+}
+
+export async function createSpace(name: string, icon: string, color: string): Promise<number> {
+  const result = await getDb().execute(
+    'INSERT INTO spaces (name, icon, color, sort_order) SELECT ?, ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM spaces',
+    [name.trim(), icon, color]
+  );
+  markVaultChanged();
+  return Number(result.lastInsertId);
+}
+
+export async function updateSpace(id: number, name: string, icon: string, color: string): Promise<void> {
+  await getDb().execute('UPDATE spaces SET name = ?, icon = ?, color = ? WHERE id = ?', [name.trim(), icon, color, id]);
+  markVaultChanged();
+}
+
+export async function deleteSpace(id: number): Promise<void> {
+  const result = await getDb().execute(`DELETE FROM spaces WHERE id = ? AND id <> 1
+    AND NOT EXISTS (SELECT 1 FROM entries WHERE space_id = spaces.id)
+    AND NOT EXISTS (SELECT 1 FROM folders WHERE space_id = spaces.id)
+    AND NOT EXISTS (SELECT 1 FROM tags WHERE space_id = spaces.id)`, [id]);
+  if (!result.rowsAffected) throw new Error('请先移出所有账号（含回收站），并清空文件夹和标签');
+  markVaultChanged();
+}
+
+export async function reorderSpaces(ids: number[]): Promise<void> {
+  await getDb().execute(`UPDATE spaces SET sort_order = positions.key
+    FROM json_each(?) AS positions WHERE spaces.id = positions.value`, [JSON.stringify(ids)]);
+  markVaultChanged();
+}
+
+export async function moveEntries(ids: number[], spaceId: number, folderId: number | null, tagIds: number[]): Promise<void> {
+  await invoke('move_entries', { db: await getDbPath(), ids, spaceId, folderId, tagIds });
+  markVaultChanged();
+}
+
 // === Folders ===
 export async function getFolders(): Promise<Folder[]> {
   return getDb().select('SELECT * FROM folders ORDER BY sort_order, created_at, id');
 }
 
-export async function createFolder(name: string, icon: string = 'Folder', parentId: number | null = null): Promise<number> {
+export async function createFolder(name: string, icon: string = 'Folder', parentId: number | null = null, spaceId = 1): Promise<number> {
   const result = await getDb().execute(
-    'INSERT INTO folders (name, icon, parent_id, sort_order) VALUES (?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM folders))',
-    [name, icon, parentId]
+    'INSERT INTO folders (name, icon, parent_id, space_id, sort_order) SELECT ?, ?, ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM folders WHERE space_id = ? AND parent_id IS ?',
+    [name, icon, parentId, spaceId, spaceId, parentId]
   );
   markVaultChanged();
   return Number(result.lastInsertId);
+}
+
+export async function moveFolder(id: number, parentId: number | null): Promise<void> {
+  await getDb().execute(`UPDATE folders SET parent_id = ?, sort_order = (
+    SELECT COALESCE(MAX(f.sort_order), -1) + 1 FROM folders f
+    WHERE f.space_id = folders.space_id AND f.parent_id IS ?
+  ) WHERE id = ?`, [parentId, parentId, id]);
+  markVaultChanged();
 }
 
 export async function reorderFolders(ids: number[]): Promise<void> {
@@ -238,10 +305,10 @@ export async function getTags(): Promise<Tag[]> {
   return getDb().select('SELECT * FROM tags ORDER BY sort_order, created_at, id');
 }
 
-export async function createTag(name: string, color: string = '#7DD3C0'): Promise<number> {
+export async function createTag(name: string, color: string = '#7DD3C0', spaceId = 1): Promise<number> {
   const result = await getDb().execute(
-    'INSERT INTO tags (name, color, sort_order) VALUES (?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM tags))',
-    [name, color]
+    'INSERT INTO tags (name, color, space_id, sort_order) SELECT ?, ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM tags WHERE space_id = ?',
+    [name, color, spaceId, spaceId]
   );
   markVaultChanged();
   return Number(result.lastInsertId);
@@ -297,12 +364,13 @@ async function decryptRows(rows: any[]): Promise<any[]> {
 }
 
 // ================ Entries ================
-export async function getEntries(folderId?: number, tagId?: number, search?: string): Promise<Entry[]> {
+export async function getEntries(folderId?: number, tagId?: number, search?: string, spaceId?: number): Promise<Entry[]> {
   let sql = `
     SELECT e.*, GROUP_CONCAT(t.name) as tag_names, GROUP_CONCAT(t.color) as tag_colors,
            (SELECT COUNT(*) FROM attachments a WHERE a.entry_id = e.id) as attach_count,
-           f.name as folder_name
+           f.name as folder_name, s.name as space_name
     FROM entries e
+    JOIN spaces s ON s.id = e.space_id
     LEFT JOIN entry_tags et ON e.id = et.entry_id
     LEFT JOIN tags t ON et.tag_id = t.id
     LEFT JOIN folders f ON e.folder_id = f.id
@@ -312,16 +380,21 @@ export async function getEntries(folderId?: number, tagId?: number, search?: str
 
   const searching = !!(search && search.trim());
   if (folderId !== undefined && !searching) {
-    conditions.push('e.folder_id = ?');
+    conditions.push(`e.folder_id IN (
+      WITH RECURSIVE subtree(id) AS (
+        SELECT id FROM folders WHERE id = ?
+        UNION SELECT f.id FROM folders f JOIN subtree p ON f.parent_id = p.id
+      ) SELECT id FROM subtree
+    )`);
     params.push(folderId);
   }
   if (tagId !== undefined && !searching) {
-    conditions.push('et.tag_id = ?');
+    conditions.push('e.id IN (SELECT entry_id FROM entry_tags WHERE tag_id = ?)');
     params.push(tagId);
   }
-  // 搜索时加密字段（用户名/备注/自定义字段/TOTP）无法在 SQL 中匹配，故拉取全部后在内存中全字段过滤
-  if (searching) {
-    // 不加 SQL 条件，交给 filterEntriesByQuery 做全字段匹配
+  if (spaceId !== undefined) {
+    conditions.push('e.space_id = ?');
+    params.push(spaceId);
   }
 
   if (conditions.length > 0) {
@@ -350,6 +423,7 @@ export function filterEntriesByQuery(entries: Entry[], rawQuery: string): Entry[
       e.username || '',
       e.notes || '',
       e.totp_secret || '',
+      e.space_name || '',
       e.folder_name || '',
       e.tag_names || '',
     ];
@@ -366,8 +440,9 @@ export function filterEntriesByQuery(entries: Entry[], rawQuery: string): Entry[
 export async function getFavorites(): Promise<Entry[]> {
   const rows: any[] = await getDb().select(`    SELECT e.*, GROUP_CONCAT(t.name) as tag_names, GROUP_CONCAT(t.color) as tag_colors,
            (SELECT COUNT(*) FROM attachments a WHERE a.entry_id = e.id) as attach_count,
-           f.name as folder_name
+           f.name as folder_name, s.name as space_name
     FROM entries e
+    JOIN spaces s ON s.id = e.space_id
     LEFT JOIN entry_tags et ON e.id = et.entry_id
     LEFT JOIN tags t ON et.tag_id = t.id
     LEFT JOIN folders f ON e.folder_id = f.id
@@ -406,8 +481,8 @@ export async function createEntry(
       ? '(SELECT COALESCE(MIN(sort_order), 0) - 1 FROM entries)'
       : '(SELECT COALESCE(MAX(sort_order), -1) + 1 FROM entries)';
     const result = await getDb().execute(
-      `INSERT INTO entries (title, username, password, totp_secret, website, domain, notes, icon, icon_file, folder_id, is_favorite, custom_fields, browser_sites, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${sortOrderExpression})`,
+      `INSERT INTO entries (title, username, password, totp_secret, website, domain, notes, icon, icon_file, folder_id, is_favorite, custom_fields, browser_sites, space_id, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${sortOrderExpression})`,
       [
         entry.title || '',
         entry.username ? await encryptField(key as any, entry.username) : '',
@@ -422,6 +497,7 @@ export async function createEntry(
         entry.is_favorite ? 1 : 0,
         cfJson,
         entry.browser_sites ?? '[]',
+        entry.space_id ?? 1,
       ]
     );
     const entryId = Number(result.lastInsertId);
@@ -490,7 +566,7 @@ export async function updateEntry(id: number, entry: Partial<Entry>, tagIds?: nu
 
     const updateCols = [
       'title = ?', 'username = ?', 'password = ?', 'totp_secret = ?', 'website = ?', 'domain = ?', 'notes = ?',
-      'icon = ?', 'icon_file = ?', 'folder_id = ?', 'is_favorite = ?', 'updated_at = datetime(\'now\', \'localtime\')',
+      'icon = ?', 'icon_file = ?', 'folder_id = ?', 'space_id = ?', 'is_favorite = ?', 'updated_at = datetime(\'now\', \'localtime\')',
     ];
     const updateParams: any[] = [
       entry.title,
@@ -503,6 +579,7 @@ export async function updateEntry(id: number, entry: Partial<Entry>, tagIds?: nu
       prepared.icon,
       prepared.icon_file,
       entry.folder_id,
+      entry.space_id ?? current?.space_id ?? 1,
       entry.is_favorite ? 1 : 0,
     ];
     if (cfJson !== undefined) {
@@ -547,8 +624,9 @@ export async function getTrashedEntries(): Promise<Entry[]> {
   const rows: any[] = await getDb().select(`
     SELECT e.*, GROUP_CONCAT(t.name) as tag_names, GROUP_CONCAT(t.color) as tag_colors,
            (SELECT COUNT(*) FROM attachments a WHERE a.entry_id = e.id) as attach_count,
-           f.name as folder_name
+           f.name as folder_name, s.name as space_name
     FROM entries e
+    JOIN spaces s ON s.id = e.space_id
     LEFT JOIN entry_tags et ON e.id = et.entry_id
     LEFT JOIN tags t ON et.tag_id = t.id
     LEFT JOIN folders f ON e.folder_id = f.id

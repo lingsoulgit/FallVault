@@ -3,7 +3,8 @@ import ExcelJS from 'exceljs';
 import { writeFile, mkdir } from '@tauri-apps/plugin-fs';
 import { readFileBytes } from '@/lib/rustFs';
 import { decryptAttachment } from '@/lib/crypto';
-import { getPasswordHistory, getAttachments } from '@/lib/db';
+import { folderPath } from '@/lib/spaces';
+import { getPasswordHistory, getAttachments, getSpaces } from '@/lib/db';
 import type { Entry, Folder, Tag } from '@/types';
 
 export interface ExportRow {
@@ -14,6 +15,7 @@ export interface ExportRow {
   website: string;
   notes: string;
   totp: string;           // 2FA 密钥（otpauth:// 或 Base32）
+  spaceName: string;
   folderName: string;
   tagNames: string;
   customFields: string;   // 自定义字段（key: value 列表）
@@ -49,7 +51,7 @@ function safeName(s: string): string {
 }
 
 // 丰富单条账号：补充分类名 + 拉取密码历史 + 附件列表
-async function enrichEntry(e: Entry, folderMap: Map<number, string>): Promise<ExportRow> {
+async function enrichEntry(e: Entry, spaceName: string, folderName: string): Promise<ExportRow> {
   let tagNames = '';
   if (e.tag_names) tagNames = e.tag_names.split(',').filter(Boolean).join('、');
 
@@ -91,7 +93,8 @@ async function enrichEntry(e: Entry, folderMap: Map<number, string>): Promise<Ex
     website: e.website || '',
     notes: (e.notes || '').replace(/\r?\n/g, ' / '),
     totp: e.totp_secret || '',
-    folderName: e.folder_id != null ? (folderMap.get(e.folder_id) || '') : '',
+    spaceName,
+    folderName,
     tagNames,
     customFields,
     passwordHistory,
@@ -106,10 +109,29 @@ async function enrichEntry(e: Entry, folderMap: Map<number, string>): Promise<Ex
 
 // 异步构建（拉取密码历史 + 附件 + 分类名）
 async function buildRows(entries: Entry[], folders: Folder[], tags: Tag[]): Promise<ExportRow[]> {
-  const folderMap = new Map<number, string>();
-  for (const f of folders) folderMap.set(f.id, f.name);
-  const enriched = await Promise.all(entries.map((e) => enrichEntry(e, folderMap)));
-  return enriched;
+  const spaces = entries.some((entry) => !entry.space_name) ? await getSpaces() : [];
+  const names = new Map(spaces.map((space) => [space.id, space.name]));
+  const bySpace = new Map<number, Folder[]>();
+  for (const folder of folders) {
+    const id = folder.space_id ?? 1;
+    if (!bySpace.has(id)) bySpace.set(id, []);
+    const name = folder.name.replace(/[\\/]/g, '\\$&');
+    bySpace.get(id)!.push({ ...folder, name });
+  }
+  const paths = new Map<string, string>();
+  return Promise.all(entries.map((entry) => {
+    const spaceId = entry.space_id ?? 1;
+    const spaceName = entry.space_name || names.get(spaceId) || (spaceId === 1 ? '默认空间' : '');
+    if (!spaceName) throw new Error('Unknown export space');
+    const id = entry.folder_id;
+    if (id == null) return enrichEntry(entry, spaceName, '');
+    const scoped = bySpace.get(spaceId) ?? [];
+    const key = spaceId + ':' + id;
+    if (!paths.has(key) && scoped.some((folder) => folder.id === id)) {
+      paths.set(key, folderPath(scoped, id));
+    }
+    return enrichEntry(entry, spaceName, paths.get(key) ?? '');
+  }));
 }
 
 // 排序：收藏优先 → 更新时间倒序 → ID 倒序
@@ -122,7 +144,7 @@ function sortRows(rows: ExportRow[]): ExportRow[] {
 }
 
 const COLUMNS = [
-  '序号', '标题', '分类', '标签', '账号/用户名', '密码', '网站地址', '2FA 密钥',
+  '序号', '标题', '空间', '文件夹路径', '标签', '账号/用户名', '密码', '网站地址', '2FA 密钥',
   '自定义字段', '密码历史', '附件', '图标', '备注', '收藏', '创建时间', '更新时间',
 ];
 
@@ -141,7 +163,8 @@ export async function exportToXlsx(entries: Entry[], folders: Folder[], tags: Ta
   sheet.columns = [
     { header: '序号', key: 'idx', width: 6 },
     { header: '标题', key: 'title', width: 24 },
-    { header: '分类', key: 'folder', width: 14 },
+    { header: '空间', key: 'space', width: 18 },
+    { header: '文件夹路径', key: 'folder', width: 32 },
     { header: '标签', key: 'tags', width: 20 },
     { header: '账号/用户名', key: 'username', width: 26 },
     { header: '密码', key: 'password', width: 24 },
@@ -172,6 +195,7 @@ export async function exportToXlsx(entries: Entry[], folders: Folder[], tags: Ta
     sheet.addRow({
       idx: i + 1,
       title: r.title,
+      space: r.spaceName,
       folder: r.folderName,
       tags: r.tagNames,
       username: r.username,
@@ -194,7 +218,7 @@ export async function exportToXlsx(entries: Entry[], folders: Folder[], tags: Ta
     if (rowNumber === 1) return;
     row.height = 20;
     row.alignment = { vertical: 'middle' };
-    const favCell = row.getCell(14);
+    const favCell = row.getCell('fav');
     if (favCell.value === '是') {
       row.fill = {
         type: 'pattern',
@@ -241,7 +265,8 @@ export function buildTxt(entries: Entry[], folders: Folder[], tags: Tag[]): Prom
     rows.forEach((r, i) => {
       lines.push(`【${i + 1}】${r.title}`);
       lines.push('─'.repeat(46));
-      if (r.folderName) lines.push(`  分类：${r.folderName}`);
+      lines.push(`  空间：${r.spaceName}`);
+      if (r.folderName) lines.push(`  文件夹路径：${r.folderName}`);
       if (r.tagNames) lines.push(`  标签：${r.tagNames}`);
       lines.push(`  账号：${r.username}`);
       lines.push(`  密码：${r.password}`);
@@ -281,7 +306,7 @@ export async function exportToCsv(entries: Entry[], folders: Folder[], tags: Tag
   const lines = [header.join(',')];
   rows.forEach((r, i) => {
     const cells = [
-      String(i + 1), r.title, r.folderName, r.tagNames, r.username, r.password, r.website, r.totp,
+      String(i + 1), r.title, r.spaceName, r.folderName, r.tagNames, r.username, r.password, r.website, r.totp,
       r.customFields, r.passwordHistory, r.attachments, r.icon, r.notes, r.isFavorite, r.createdAt, r.updatedAt,
     ];
     lines.push(cells.map((c) => {
@@ -311,6 +336,7 @@ export async function exportToJson(entries: Entry[], folders: Folder[], tags: Ta
       website: r.website,
       totp: r.totp,
       notes: r.notes,
+      space: r.spaceName,
       folder: r.folderName,
       tags: r.tagNames,
       customFields: r.customFields,

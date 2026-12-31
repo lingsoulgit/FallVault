@@ -4,6 +4,7 @@ import { useIntegrityStore } from '@/stores/integrityStore';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { encryptedFieldLabel } from '@/lib/entryEncryption';
+import { SpaceBadge } from './SpaceBadge';
 import { type IntegrityIssue, verifyIntegrity } from '@/lib/crypto';
 import { applyEntryRecoveries, type EntryRecoveryPreview } from '@/lib/vaultBackup';
 import {
@@ -142,7 +143,7 @@ export function IntegrityDetails() {
           )}
           {report.issues.map((issue) => (
             <article key={issue.entryId} className="rounded-xl border border-amber-400/25 bg-amber-400/5 p-4 space-y-2">
-              <div className="font-medium break-words">{issue.title || (isEn ? 'Untitled' : '未命名账号')} <span className="text-xs text-[var(--moon-dim)]">ID: {issue.entryId}{issue.deleted ? (isEn ? ' · Trash' : ' · 回收站') : ''}</span></div>
+              <div className="font-medium break-words"><SpaceBadge id={issue.spaceId} /> {issue.title || (isEn ? 'Untitled' : '未命名账号')} <span className="text-xs text-[var(--moon-dim)]">ID: {issue.entryId}{issue.deleted ? (isEn ? ' · Trash' : ' · 回收站') : ''}</span></div>
               {issue.website && <p className="text-xs text-[var(--moon-dim)] break-all">{issue.website}</p>}
               <p className="text-sm text-amber-200">{isEn ? 'Affected fields: ' : '异常字段：'}{issue.fields.map((field) => encryptedFieldLabel(field, isEn)).join('、')}</p>
               {issue.historyIds.length > 0 && <p className="text-xs">{isEn ? 'History IDs: ' : '密码历史 ID：'}{issue.historyIds.join(', ')}</p>}
@@ -226,7 +227,7 @@ export function IntegrityDetails() {
                       : `已找到 ${previews.length} 个账号、${previewFieldCount} 个可恢复字段`}</p>
                     {previews.map((preview) => (
                       <div key={preview.entryId} className="pt-1">
-                        <p className="text-[var(--moon)]">{preview.title} · {preview.fields.map((field) => encryptedFieldLabel(field, isEn)).join('、')}</p>
+                        <p className="text-[var(--moon)]"><SpaceBadge id={preview.spaceId} /> {preview.title} · {preview.fields.map((field) => encryptedFieldLabel(field, isEn)).join('、')}</p>
                         <p className="text-[var(--moon-dim)]">{isEn ? 'Backup: ' : '备份：'}{preview.backupTime}</p>
                       </div>
                     ))}

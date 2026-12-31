@@ -1,5 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { Lock, Star, ExternalLink, Copy, Eye, EyeOff, Edit2, Trash2, Paperclip, X, Wand2, Folder, ChevronDown, Check } from 'lucide-react';
+import { SpaceBadge } from './SpaceBadge';
+import { folderPath } from '@/lib/spaces';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { getEntryTags, moveEntryToTrash } from '@/lib/db';
@@ -17,7 +19,7 @@ import { startWindowDragFromBackdrop } from '@/lib/windowDrag';
 
 export function EntryDetail() {
   const {
-    entries, selectedEntryId, isDetailOpen, setDetailOpen,
+    entries, folders, selectedEntryId, isDetailOpen, setDetailOpen,
     setEditingEntry, setNewEntryPrefill, setIsEntryModalOpen, setConfirmDialog, toggleEntryFavorite, refreshAll,
   } = useAppStore();
   const { addToast } = useToastStore();
@@ -143,6 +145,7 @@ export function EntryDetail() {
           icon: entry.icon || '',
           icon_file: entry.icon_file || '',
           domain: entry.domain || '',
+          space_id: entry.space_id,
           folder_id: entry.folder_id,
           is_favorite: entry.is_favorite,
           customFields: entry.customFields?.map((field) => ({ key: field.key, value: '' })) || [],
@@ -172,7 +175,7 @@ export function EntryDetail() {
     }
   };
 
-  const folderName = entry.folder_name || (isEn ? 'Uncategorized' : '未分类');
+  const folderName = (entry.folder_id && folderPath(folders, entry.folder_id)) || entry.folder_name || (isEn ? 'Uncategorized' : '未分类');
   const tagNames = entry.tag_names ? entry.tag_names.split(',') : [];
   const tagColors = entry.tag_colors ? entry.tag_colors.split(',') : [];
 
@@ -324,9 +327,10 @@ export function EntryDetail() {
 
         {/* 分类和标签 */}
         <div className="mt-4 flex flex-wrap items-center gap-1.5">
+          <SpaceBadge id={entry.space_id} className="self-stretch border border-[color:color-mix(in_srgb,currentColor_15%,transparent)]" />
           <span
             className="flex max-w-full items-center gap-1.5 rounded border border-[rgba(192,200,216,0.15)] bg-[rgba(192,200,216,0.06)] px-2.5 py-1 text-[11px] font-medium text-[var(--moon-dim)]"
-            title={`${isEn ? 'Category' : '分类'}：${folderName}`}
+            title={`${isEn ? 'Folder' : '文件夹'}：${folderName}`}
           >
             <Folder size={12} className="shrink-0" aria-hidden="true" />
             <span className="min-w-0 break-all">{folderName}</span>

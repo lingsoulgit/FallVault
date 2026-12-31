@@ -49,7 +49,9 @@ form button { width: 100%; margin-top: 10px; }
 .editor label { display: block; margin: 10px 0 4px; color: #becbd9; font-size: 13px; }
 .editor input, .editor select { color: #eef4ff; font-size: 14px; }
 .editor label input, .editor select { margin-top: 4px; }
-.editor select { width: 100%; padding: 10px; border: 1px solid #35465a; background: #0e151d; border-radius: 9px; }
+.space-filter, .editor select { width: 100%; padding: 10px; border: 1px solid #35465a; background: #0e151d; border-radius: 9px; }
+.space-filter { margin-bottom: 8px; color: #deecf2; font: inherit; }
+.space-label { color: #98decf; font-size: 12px; overflow-wrap: anywhere; margin-bottom: 4px; }
 .target { margin: 10px 0; overflow-wrap: anywhere; }
 .secret { position: relative; }
 .secret input { padding-right: 42px; }

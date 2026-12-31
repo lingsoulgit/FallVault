@@ -1,19 +1,21 @@
-import { useState, useEffect } from 'react';
-import { X, Download, Upload, Copy, Check } from 'lucide-react';
+import { useState } from 'react';
+import { X, Download, Upload, Copy } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { useToastStore } from '@/stores/toastStore';
 import { getEntries, createEntry } from '@/lib/db';
 import { buildOtpAuthUri, parseOtpAuth, parseGoogleMigration } from '@/lib/totp';
-import { translate } from '@/lib/i18n';
 import { save } from '@tauri-apps/plugin-dialog';
 import { writeFile } from '@tauri-apps/plugin-fs';
 import { startWindowDragFromBackdrop } from '@/lib/windowDrag';
 
 export function TotpMigrationModal() {
-  const { setIsTotpMigrationOpen, settings, refreshAll } = useAppStore();
+  const { setIsTotpMigrationOpen, settings, refreshAll, spaces, selectedSpaceId } = useAppStore();
   const { addToast } = useToastStore();
   const isEn = settings.language === 'en';
-  const t = (k: any) => translate(settings.language, k);
+  const [exportSpace, setExportSpace] = useState(selectedSpaceId);
+  const [importSpace, setImportSpace] = useState(selectedSpaceId ?? 1);
+  const [importing, setImporting] = useState(false);
+  const spaceOptions = spaces.map((space) => <option key={space.id} value={space.id}>{space.name}</option>);
   const [importText, setImportText] = useState('');
   const [importResult, setImportResult] = useState<{ ok: number; skip: number } | null>(null);
 
@@ -23,11 +25,12 @@ export function TotpMigrationModal() {
     setImportResult(null);
   };
 
-  // 导出：收集所有带 TOTP 的账号，生成 otpauth URI 列表
+  // 只转换所选范围内的 TOTP，保留标准 otpauth URI 格式。
   const exportUris = async (): Promise<string> => {
-    const all = await getEntries();
+    const all = await getEntries(undefined, undefined, undefined, exportSpace ?? undefined);
     const lines: string[] = [];
     for (const e of all) {
+      if (exportSpace !== null && (e.space_id ?? 1) !== exportSpace) continue;
       if (e.totp_secret && e.totp_secret.trim()) {
         const secret = e.totp_secret.trim();
         lines.push(buildOtpAuthUri(secret, e.title || 'FallVault', e.title || undefined));
@@ -59,6 +62,8 @@ export function TotpMigrationModal() {
 
   // 导入：支持 Google 批量迁移链接(otpauth-migration://)、单行 otpauth://、原始 secret，每行一个
   const handleImport = async () => {
+    if (importing || !spaces.some((space) => space.id === importSpace)) return;
+    setImporting(true);
     const lines = importText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const pending: { title: string; secret: string }[] = [];
     let skip = 0;
@@ -91,12 +96,13 @@ export function TotpMigrationModal() {
     let ok = 0;
     for (const item of pending) {
       try {
-        await createEntry({ title: item.title, totp_secret: item.secret, website: '', username: '', password: '', notes: '' }, [], 'end');
+        await createEntry({ space_id: importSpace, title: item.title, totp_secret: item.secret, website: '', username: '', password: '', notes: '' }, [], 'end');
         ok++;
       } catch {
         skip++;
       }
     }
+    setImporting(false);
     setImportResult({ ok, skip });
     if (ok > 0) await refreshAll();
     addToast(isEn ? `Imported ${ok} TOTP` : `已导入 ${ok} 个 TOTP`, 'success');
@@ -108,7 +114,7 @@ export function TotpMigrationModal() {
       <div className="relative rune-panel w-full max-w-xl max-h-[85vh] overflow-y-auto p-6 rounded-2xl">
         <div className="flex items-center justify-between mb-5">
           <h2 className="text-xl font-bold text-[var(--moon)]">{isEn ? 'TOTP Migration' : 'TOTP 迁移'}</h2>
-          <button onClick={close} className="rune-btn p-2 rounded-lg text-[var(--moon-dim)] hover:text-[var(--moon)]">
+          <button disabled={importing} onClick={close} className="rune-btn p-2 rounded-lg text-[var(--moon-dim)] hover:text-[var(--moon)]">
             <X size={18} />
           </button>
         </div>
@@ -116,11 +122,15 @@ export function TotpMigrationModal() {
         {/* 导出 */}
         <div className="mb-6">
           <h3 className="text-sm font-semibold text-[var(--moon)] mb-2">{isEn ? 'Export TOTP (to another authenticator)' : '导出 TOTP（迁移到其他验证器）'}</h3>
-          <p className="text-xs text-[var(--moon-faint)] mb-3">
-            {isEn
-              ? 'Exports all entries with TOTP as otpauth:// URIs. No data leaves your device.'
-              : '把带 TOTP 的账号导出为 otpauth:// URI 列表，可导入 Google/Authy 等验证器。不上传任何数据。'}
-          </p>
+          <select
+            aria-label={isEn ? 'Export from' : '导出空间'}
+            className="rune-input w-full px-3 py-2 text-sm mb-3"
+            value={exportSpace ?? ''}
+            onChange={(e) => setExportSpace(e.target.value ? Number(e.target.value) : null)}
+          >
+            <option value="">{isEn ? 'All spaces' : '全部空间'}</option>
+            {spaceOptions}
+          </select>
           <div className="flex gap-2">
             <button onClick={handleCopy} className="rune-btn px-4 py-2 rounded-xl text-sm flex items-center gap-2 text-[var(--moon)]">
               <Copy size={15} /> {isEn ? 'Copy URIs' : '复制 URI'}
@@ -141,7 +151,17 @@ export function TotpMigrationModal() {
               ? 'Paste one or more otpauth:// URIs (or raw secrets), each on a new line.'
               : '粘贴一个或多个 otpauth:// URI（或直接粘贴密钥），每行一个，批量导入为新账号。'}
           </p>
+          <select
+            aria-label={isEn ? 'Import into' : '导入空间'}
+            className="rune-input w-full px-3 py-2 text-sm mb-3"
+            value={importSpace}
+            disabled={importing}
+            onChange={(e) => { setImportSpace(Number(e.target.value)); setImportResult(null); }}
+          >
+            {spaceOptions}
+          </select>
           <textarea
+            disabled={importing}
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
             placeholder={'otpauth-migration://offline?data=... 或 otpauth://totp/...'}
@@ -149,7 +169,7 @@ export function TotpMigrationModal() {
           />
           <button
             onClick={handleImport}
-            disabled={!importText.trim()}
+            disabled={importing || !importText.trim() || !spaces.some((space) => space.id === importSpace)}
             className="mt-3 rune-btn px-4 py-2 rounded-xl text-sm flex items-center gap-2 text-[var(--moon)] disabled:opacity-40"
           >
             <Upload size={15} /> {isEn ? 'Import' : '导入'}
